@@ -25,6 +25,7 @@ jobs:
       - name: Build
         run: go build -o deployable .
       - name: End-to-end test
-        run: test/e2e.sh ./deployable
+        # apply requires root; keep PATH so the script's fake systemctl is found
+        run: sudo env "PATH=$PATH" bash test/e2e.sh ./deployable
       - name: Shellcheck
         run: shellcheck -S warning install.sh test/e2e.sh

@@ -24,7 +24,7 @@ jobs:
           go vet ./...
           go test -race ./...
           go build -o deployable .
-          test/e2e.sh ./deployable
+          sudo env "PATH=$PATH" bash test/e2e.sh ./deployable
       - uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
