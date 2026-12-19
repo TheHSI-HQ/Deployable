@@ -1,0 +1,48 @@
+# Example deployable spec. Deploy with:  deployable apply -f example.toml
+
+packages = ["git", "build-essential", "nginx"]   # installed first (apt / dnf / apk)
+
+[settings]
+keep_releases = 3                        # old releases kept for rollback
+
+# A files-only component: cloned, no systemd unit.
+[[service]]
+name = "web-assets"
+repo = "https://github.com/you/web-assets.git"
+ref  = "v1.4.0"                          # tag, branch, or full commit sha
+
+# A long-running service built from source.
+[[service]]
+name  = "api"
+repo  = "https://github.com/you/api.git"
+ref   = "main"
+build = ["make build"]                   # runs in /opt/api.<id>/
+pre_start = ["./bin/api migrate"]        # runs before switching; failure keeps old release
+exec  = "./bin/api --listen :8080"       # relative paths resolve under /opt/api/current
+after = ["web-assets"]
+env_file = "/etc/deployable/secrets/api.env" # must exist (mode 0600); not in git
+health_url = "http://127.0.0.1:8080/healthz"
+health_timeout = "30s"
+[service.env]
+LOG_LEVEL = "info"
+[service.systemd]                        # extra [Service] keys / overrides
+LimitNOFILE = "65535"
+
+# A service from a prebuilt artifact (preferred: build in CI, not on the server).
+[[service]]
+name = "worker"
+artifact = "https://github.com/you/worker/releases/download/v2.0.0/worker_linux_amd64.tar.gz"
+sha256   = "0000000000000000000000000000000000000000000000000000000000000000"
+strip_components = 0
+exec = "./worker"
+after = ["api"]
+
+# A managed file outside /opt, here an nginx site that proxies to "api".
+# Applied after the "api" service is deployed (its source is a file in api's release).
+[[file]]
+path      = "/etc/nginx/conf.d/api.conf"
+source    = "api:deploy/nginx.conf"      # or: content = "..." for inline text
+template  = true                         # expands {{current.<service>}} -> /opt/<service>/current
+mode      = "0644"
+validate  = "nginx -t"                   # runs after the file is written; failure reverts it
+on_change = "systemctl reload nginx"     # runs when the content changed; failure reverts it
