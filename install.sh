@@ -1,9 +1,11 @@
 #!/bin/sh
-# Install the deployable binary:  curl -fsSL https://<your-host>/install.sh | sh
-# Env: ONEBOX_REPO (default OWNER/deployable), ONEBOX_VERSION (default latest), PREFIX (default /usr/local/bin)
+# Install the deployable binary from the latest GitHub release:
+#   curl -fsSL https://github.com/TheHSI-HQ/Deployable/releases/latest/download/install.sh | sh
+# Env: ONEBOX_REPO (default TheHSI-HQ/Deployable), ONEBOX_VERSION (default latest),
+#      PREFIX (default /usr/local/bin)
 set -eu
 
-REPO=${ONEBOX_REPO:-OWNER/deployable}
+REPO=${ONEBOX_REPO:-TheHSI-HQ/Deployable}
 VERSION=${ONEBOX_VERSION:-latest}
 PREFIX=${PREFIX:-/usr/local/bin}
 

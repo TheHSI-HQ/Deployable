@@ -1,10 +1,13 @@
 # deployable
 
+[![CI](https://github.com/TheHSI-HQ/Deployable/actions/workflows/ci.yml/badge.svg)](https://github.com/TheHSI-HQ/Deployable/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TheHSI-HQ/Deployable)](https://github.com/TheHSI-HQ/Deployable/releases/latest)
+
 Deploy an application onto **one server** with **one command**. A static Go binary
 that runs on the server itself (no SSH, no agent, no runtime to install).
 
 ```sh
-curl -fsSL https://your-host/install.sh | sh     # 1. get the binary
+curl -fsSL https://github.com/TheHSI-HQ/Deployable/releases/latest/download/install.sh | sh   # 1. get the binary
 deployable apply -f https://github.com/you/infra.git//deployable.toml   # 2. deploy
 ```
 
@@ -34,7 +37,7 @@ Units run `/opt/<name>/current/...`, so rollback is a symlink flip: `deployable 
 | `gc [--keep N]` | Delete old releases |
 
 Spec source (`-f`): local file, `https://` URL, or `https://host/org/repo.git//path/file.toml#ref`
-(path defaults to `deployable.toml`). Default is `./deployable.toml`. See `example.toml` for every field.
+(path defaults to `deployable.toml`). Default is `./deployable.toml`. See `example.toml` for a commented example and **[SPEC.md](SPEC.md)** for the full reference of every key.
 
 Flags for testing / odd layouts: `--opt-dir`, `--state-dir`, `--unit-dir`, `--no-systemd` (log only), `--settle N`.
 
@@ -92,4 +95,17 @@ go build -o deployable .
 test/e2e.sh ./deployable      # full flow against a fake systemctl: deploy, idempotency, failed-release rollback, prune
 ```
 
-Release: tag, then `goreleaser release` (config included), and set `OWNER/deployable` in `install.sh`.
+CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the unit tests, the e2e script and shellcheck on every push and pull request.
+
+## Release
+
+Releases are automatic. Push a version tag and `.github/workflows/release.yml` tests the code, then runs [GoReleaser](https://goreleaser.com) to publish a GitHub release with `deployable_linux_amd64.tar.gz`, `deployable_linux_arm64.tar.gz`, `checksums.txt`, `install.sh` and a generated changelog:
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Tags with a suffix (`v1.1.0-rc1`) are published as pre-releases. Install a specific version with `ONEBOX_VERSION=v1.0.0 sh install.sh`; `install.sh` verifies the download against `checksums.txt` before installing anything.
+
+To try the release build locally: `goreleaser release --snapshot --clean`.

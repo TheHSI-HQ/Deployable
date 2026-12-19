@@ -1,12 +1,32 @@
 version: 2
 project_name: deployable
+
 builds:
   - env: [CGO_ENABLED=0]
     goos: [linux]
     goarch: [amd64, arm64]
+    flags: [-trimpath]
     ldflags: ["-s -w -X main.version={{.Version}}"]
+
 archives:
   - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - SPEC.md
+      - example.toml
+
 checksum:
   name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^ci:", "Merge pull request"]
+
+release:
+  # install.sh is attached so users can fetch the matching installer too.
+  extra_files:
+    - glob: ./install.sh
+  # Tags with a suffix (v1.2.0-rc1) are marked as pre-releases.
+  prerelease: auto

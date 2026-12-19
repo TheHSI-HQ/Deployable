@@ -101,7 +101,7 @@ TOML
 ob apply -f "$T/min.toml" --prune
 [ ! -e "$T/units/deployable-web.service" ] || fail "unit should be removed"
 [ ! -e "$T/opt/web" ] || fail "web dir should be removed"
-ls "$T/opt" | grep -q '^web\.' && fail "web releases should be removed"
+compgen -G "$T/opt/web.*" >/dev/null && fail "web releases should be removed"
 
 
 echo "=== managed files ([[file]])"

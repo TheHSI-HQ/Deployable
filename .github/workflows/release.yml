@@ -1,0 +1,34 @@
+name: Release
+
+# Push a tag like v1.2.3 and this builds, tests and publishes a GitHub release
+# with linux/amd64 and linux/arm64 archives, checksums.txt and install.sh.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # goreleaser needs the full history for the changelog
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test before releasing
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -o deployable .
+          test/e2e.sh ./deployable
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

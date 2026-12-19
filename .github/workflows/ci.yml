@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      - name: Unit tests
+        run: go test -race ./...
+      - name: Build
+        run: go build -o deployable .
+      - name: End-to-end test
+        run: test/e2e.sh ./deployable
+      - name: Shellcheck
+        run: shellcheck -S warning install.sh test/e2e.sh
