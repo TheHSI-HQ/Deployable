@@ -14,7 +14,7 @@ const usage = `deployable - deploy an application onto this server from one comm
 
 Usage:
   deployable plan     [-f spec]            show what apply would change
-  deployable apply    [-f spec] [--prune] [--upgrade-packages]
+  deployable apply    [-f spec] [--prune] [--upgrade-packages] [--no-input]
                                        make the server match the spec
   deployable status                        show live releases and service state
   deployable rollback <service>            switch back to the previous release
@@ -100,6 +100,7 @@ func dispatch(cmd string, args []string) error {
 		fs.StringVar(&f.file, "f", "", "spec file, URL or git repo")
 		fs.BoolVar(&f.prune, "prune", false, "remove services and managed files that are no longer in the spec")
 		fs.BoolVar(&f.ctx.UpgradePackages, "upgrade-packages", false, "also upgrade the packages listed in the spec")
+		fs.BoolVar(&noInput, "no-input", false, "never let steps prompt, even from a terminal (also: DEPLOYABLE_NO_INPUT=1)")
 	}
 	switch cmd {
 	case "plan", "apply":

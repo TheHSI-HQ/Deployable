@@ -39,6 +39,8 @@ Units run `/opt/<name>/current/...`, so rollback is a symlink flip: `deployable 
 Spec source (`-f`): local file, `https://` URL, or `https://host/org/repo.git//path/file.toml#ref`
 (path defaults to `deployable.toml`). Default is `./deployable.toml`. See `example.toml` for a commented example and **[SPEC.md](SPEC.md)** for the full reference of every key.
 
+**Interactive prompts.** When `apply` is started from a terminal, `run` steps, tasks and file hooks get that terminal as stdin, so scripts can prompt (`read`, `[ -t 0 ]` checks, etc.) and prompt text shows up immediately. Guards (`when` / `unless`) never receive stdin. With no terminal (CI, cron, `</dev/null`), `--no-input`, or `DEPLOYABLE_NO_INPUT=1`, steps run with no stdin as before, so `[ -t 0 ]` is false. Step output still goes through a pipe, so `[ -t 1 ]` stays false.
+
 Flags for testing / odd layouts: `--opt-dir`, `--state-dir`, `--unit-dir`, `--no-systemd` (log only), `--settle N`.
 
 ## Spec essentials

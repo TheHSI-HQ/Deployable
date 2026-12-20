@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -158,5 +160,21 @@ func TestTemplateExpansion(t *testing.T) {
 	b, _, _ = c.desiredContent(f, nil, nil)
 	if !strings.Contains(string(b), "{{current.api}}") {
 		t.Error("without template=true the content must be verbatim")
+	}
+}
+
+func TestPrefixWriterStreamsPartialLines(t *testing.T) {
+	r, wp, _ := os.Pipe()
+	old := os.Stdout
+	os.Stdout = wp
+	w := &prefixWriter{prefix: "> "}
+	w.Write([]byte("Name: "))  // a prompt, no newline yet
+	w.Write([]byte("a\nb\nc")) // finishes the line, then a partial one
+	w.Flush()
+	wp.Close()
+	os.Stdout = old
+	got, _ := io.ReadAll(r)
+	if want := "> Name: a\n> b\n> c\n"; string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
