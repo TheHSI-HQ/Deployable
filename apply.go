@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -243,7 +244,8 @@ func (c *Ctx) Status(st *State) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	var tbuf bytes.Buffer
+	tw := tabwriter.NewWriter(&tbuf, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "SERVICE\tRELEASE\tREV\tSTATE\tDEPLOYED\tHISTORY")
 	for _, n := range names {
 		l := st.Services[n].Live()
@@ -261,6 +263,7 @@ func (c *Ctx) Status(st *State) {
 			l.At.Local().Format("2006-01-02 15:04"), len(st.Services[n].History))
 	}
 	tw.Flush()
+	fmt.Print(paintTable(tbuf.String()))
 }
 
 func (c *Ctx) StatusFiles(st *State) {
@@ -273,7 +276,8 @@ func (c *Ctx) StatusFiles(st *State) {
 	}
 	sort.Strings(paths)
 	fmt.Println()
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	var tbuf bytes.Buffer
+	tw := tabwriter.NewWriter(&tbuf, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "FILE\tSHA256\tSTATE")
 	for _, p := range paths {
 		state := "ok"
@@ -285,6 +289,7 @@ func (c *Ctx) StatusFiles(st *State) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", p, short(st.Files[p].SHA256), state)
 	}
 	tw.Flush()
+	fmt.Print(paintTable(tbuf.String()))
 }
 
 func (c *Ctx) StatusTasks(st *State) {
@@ -297,10 +302,12 @@ func (c *Ctx) StatusTasks(st *State) {
 	}
 	sort.Strings(names)
 	fmt.Println()
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	var tbuf bytes.Buffer
+	tw := tabwriter.NewWriter(&tbuf, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "TASK\tDEFINITION\tLAST RUN")
 	for _, n := range names {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", n, short(st.Tasks[n].Hash), st.Tasks[n].At.Local().Format("2006-01-02 15:04"))
 	}
 	tw.Flush()
+	fmt.Print(paintTable(tbuf.String()))
 }

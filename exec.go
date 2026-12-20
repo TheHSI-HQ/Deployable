@@ -21,15 +21,24 @@ type Ctx struct {
 	UpgradePackages bool // also upgrade (not just install) the spec's packages
 }
 
-func logf(format string, a ...any) { fmt.Printf(format+"\n", a...) }
+func logf(format string, a ...any) {
+	lines := strings.Split(fmt.Sprintf(format, a...), "\n")
+	for i := range lines {
+		lines[i] = paint(lines[i])
+	}
+	fmt.Println(strings.Join(lines, "\n"))
+}
 
 // noInput forces non-interactive runs (set by --no-input).
 var noInput bool
 
-// stdinIsTerminal reports whether stdin is a real terminal. /dev/null is also
-// a character device, so it is excluded explicitly.
-func stdinIsTerminal() bool {
-	fi, err := os.Stdin.Stat()
+// stdinIsTerminal reports whether stdin is a real terminal.
+func stdinIsTerminal() bool { return isTerminal(os.Stdin) }
+
+// isTerminal reports whether f is a terminal. /dev/null is also a character
+// device, so it is excluded explicitly.
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
 	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
@@ -55,12 +64,46 @@ type prefixWriter struct {
 	prefix   string
 	midLine  bool // the last write ended without a newline
 	prompted bool // ... and it may have been a prompt the user answered
+	cur      []byte
+	tail     []string // last non-blank output lines, for error reports
+}
+
+func (w *prefixWriter) capture(p []byte) {
+	for _, b := range p {
+		if b == '\n' {
+			w.pushTail()
+		} else if len(w.cur) < 4096 {
+			w.cur = append(w.cur, b)
+		}
+	}
+}
+
+func (w *prefixWriter) pushTail() {
+	s := string(w.cur)
+	w.cur = w.cur[:0]
+	if i := strings.LastIndexByte(s, '\r'); i >= 0 {
+		s = s[i+1:] // progress bars: keep the final redraw
+	}
+	if s = strings.TrimRight(s, " \t\r"); strings.TrimSpace(s) == "" {
+		return
+	}
+	if w.tail = append(w.tail, s); len(w.tail) > tailLines {
+		w.tail = w.tail[1:]
+	}
+}
+
+// Tail returns the last few lines of output seen so far.
+func (w *prefixWriter) Tail() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.tail...)
 }
 
 func (w *prefixWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := len(p)
+	w.capture(p)
 	var out bytes.Buffer
 	if w.midLine && w.prompted && len(p) > 0 && p[0] != '\n' {
 		// the user pressed Enter after a prompt, so the cursor is on a fresh line
@@ -68,7 +111,7 @@ func (w *prefixWriter) Write(p []byte) (int, error) {
 	}
 	for len(p) > 0 {
 		if !w.midLine {
-			out.WriteString(w.prefix)
+			out.WriteString(dim(w.prefix))
 			w.midLine = true
 		}
 		i := bytes.IndexByte(p, '\n')
@@ -88,6 +131,9 @@ func (w *prefixWriter) Write(p []byte) (int, error) {
 func (w *prefixWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.cur) > 0 {
+		w.pushTail()
+	}
 	if w.midLine {
 		fmt.Println()
 		w.midLine = false
@@ -107,7 +153,7 @@ func run(prefix, dir string, env []string, name string, args ...string) error {
 	err := cmd.Run()
 	w.Flush()
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return &cmdError{Cmd: name + " " + strings.Join(args, " "), Err: err, Tail: w.Tail()}
 	}
 	return nil
 }
@@ -119,7 +165,7 @@ func runShell(prefix, dir string, env []string, line string) error {
 
 // runShellAs is runShell with a choice of shell ("sh" or "bash").
 func runShellAs(shell, prefix, dir string, env []string, line string) error {
-	logf("    %s $ %s", prefix, line)
+	logCmd(prefix, line)
 	cmd := exec.Command(shellOr(shell), "-ec", line)
 	cmd.Dir = dir
 	cmd.Env = env
@@ -131,7 +177,7 @@ func runShellAs(shell, prefix, dir string, env []string, line string) error {
 	err := cmd.Run()
 	w.Flush()
 	if err != nil {
-		return fmt.Errorf("command failed: %s: %w", line, err)
+		return &cmdError{Prefix: "command failed: ", Cmd: line, Err: err, Tail: w.Tail()}
 	}
 	return nil
 }

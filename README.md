@@ -41,6 +41,17 @@ Spec source (`-f`): local file, `https://` URL, or `https://host/org/repo.git//p
 
 **Interactive prompts.** When `apply` is started from a terminal, `run` steps, tasks and file hooks get that terminal as stdin, so scripts can prompt (`read`, `[ -t 0 ]` checks, etc.) and prompt text shows up immediately. Guards (`when` / `unless`) never receive stdin. With no terminal (CI, cron, `</dev/null`), `--no-input`, or `DEPLOYABLE_NO_INPUT=1`, steps run with no stdin as before, so `[ -t 0 ]` is false. Step output still goes through a pipe, so `[ -t 1 ]` stays false.
 
+**Colors and errors.** Output is colored when stdout/stderr is a terminal: step headers, `+`/`-`/`~` in plans, state words in `status`, and dimmed command and output prefixes. Colors switch off automatically when piped, with `--no-color`, `NO_COLOR=1` or `TERM=dumb`; `FORCE_COLOR=1` forces them on. A failed command is reported as a block with the failing step, the command, its exit status, the last lines of its output and, where one applies, a hint:
+
+```
+error: task env-files failed
+  command:  ./deploy/scripts/setup_env.sh
+  result:   exited with status 1
+  output:   (last lines)
+    | the env files need answers: run in a terminal
+  hint:     this step wants a terminal and deployable has none ...
+```
+
 Flags for testing / odd layouts: `--opt-dir`, `--state-dir`, `--unit-dir`, `--no-systemd` (log only), `--settle N`.
 
 ## Spec essentials
