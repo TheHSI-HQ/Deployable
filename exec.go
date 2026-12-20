@@ -71,10 +71,15 @@ func run(prefix, dir string, env []string, name string, args ...string) error {
 	return nil
 }
 
-// runShell runs a build/hook command line through sh -c.
+// runShell runs a build/hook command line through sh -ec.
 func runShell(prefix, dir string, env []string, line string) error {
+	return runShellAs("sh", prefix, dir, env, line)
+}
+
+// runShellAs is runShell with a choice of shell ("sh" or "bash").
+func runShellAs(shell, prefix, dir string, env []string, line string) error {
 	logf("    %s $ %s", prefix, line)
-	cmd := exec.Command("sh", "-ec", line)
+	cmd := exec.Command(shellOr(shell), "-ec", line)
 	cmd.Dir = dir
 	cmd.Env = env
 	w := &prefixWriter{prefix: fmt.Sprintf("    %s | ", prefix)}

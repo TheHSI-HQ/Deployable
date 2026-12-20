@@ -2,8 +2,26 @@
 
 packages = ["git", "build-essential", "nginx"]   # installed first (apt / dnf / apk)
 
+# {{vars.name}} is replaced by its value everywhere in this file
+[vars]
+api_port = "8080"
+
+# Shared defaults for services; a service opts in with extends = "go-app".
+# Lists (build, pre_start, after) are concatenated, template first.
+[template.go-app]
+ref = "main"
+
 [settings]
 keep_releases = 3                        # old releases kept for rollback
+
+# Host preparation. Every step has its own guard, so this is re-checked on each apply and only
+# runs when something is missing; `plan` shows why.
+[[task]]
+name = "accounts"
+run = [
+  { unless = "getent group app", run = "groupadd --system app" },
+  { unless = "id app",           run = "useradd --system --no-create-home -g app app" },
+]
 
 # A files-only component: cloned, no systemd unit.
 [[service]]
@@ -14,14 +32,17 @@ ref  = "v1.4.0"                          # tag, branch, or full commit sha
 # A long-running service built from source.
 [[service]]
 name  = "api"
+extends = "go-app"                       # inherits ref (and anything else) from [template.go-app]
 repo  = "https://github.com/you/api.git"
-ref   = "main"
 build = ["make build"]                   # runs in /opt/api.<id>/
-pre_start = ["./bin/api migrate"]        # runs before switching; failure keeps old release
-exec  = "./bin/api --listen :8080"       # relative paths resolve under /opt/api/current
-after = ["web-assets"]
+pre_start = [                            # runs before switching; failure keeps old release
+  { name = "init db", unless = "test -f /var/lib/api/.db", run = "./bin/api initdb && touch /var/lib/api/.db" },
+  "./bin/api migrate",
+]
+exec  = "./bin/api --listen :{{vars.api_port}}"   # relative paths resolve under /opt/api/current
+after = ["web-assets", "accounts"]       # services and tasks
 env_file = "/etc/deployable/secrets/api.env" # must exist (mode 0600); not in git
-health_url = "http://127.0.0.1:8080/healthz"
+health_url = "http://127.0.0.1:{{vars.api_port}}/healthz"
 health_timeout = "30s"
 [service.env]
 LOG_LEVEL = "info"

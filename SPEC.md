@@ -9,6 +9,9 @@ Every key of `deployable.toml`, what it does, and what happens when you change i
 3. [Top-level keys](#3-top-level-keys)
 4. [`[[service]]` reference](#4-service-reference)
 5. [`[[file]]` reference: managed files](#5-file-reference-managed-files)
+5b. [Steps: conditional commands](#5b-steps-conditional-commands)
+5c. [`[[task]]`: host preparation that converges](#5c-task-host-preparation-that-converges)
+5d. [`[vars]` and `[template]`: writing things once](#5d-vars-and-template-writing-things-once)
 6. [The generated unit](#6-the-generated-unit)
 7. [Environment of build and hook commands](#7-environment-of-build-and-hook-commands)
 8. [What triggers what](#8-what-triggers-what)
@@ -36,6 +39,8 @@ name = "api"
 path = "/etc/example.conf"
 # ...
 ```
+
+Four more kinds of content (sections 5b to 5d) exist for specs that grow: `[[task]]` for host preparation, `[vars]` and `[template.x]` to avoid repetition, and *steps*, which let any command list carry conditions.
 
 Rules that apply everywhere:
 
@@ -142,13 +147,13 @@ The ref is resolved to an immutable commit with `git ls-remote` at plan/apply ti
 
 #### `build`
 
-*array of strings.* Shell commands run in order, inside the new release directory, after the source is fetched. Each entry runs as `sh -ec '<entry>'` (so a failing command aborts, and `sh` means dash on Debian/Ubuntu; for bash features write `bash -c '...'`). Build runs as root, and applies to artifacts too (for example, to post-process a download).
+*array of steps* (strings, or tables with conditions: see section 5b). Shell commands run in order, inside the new release directory, after the source is fetched. Each entry runs as `sh -ec '<entry>'` (so a failing command aborts, and `sh` means dash on Debian/Ubuntu; for bash features write `bash -c '...'`). Build runs as root, and applies to artifacts too (for example, to post-process a download).
 
 Builds happen in the final directory `/opt/<name>.<id>/`, so absolute paths baked in by tools (Python virtualenvs, for instance) remain valid after the switch. If any command fails, the half-built directory is deleted and the running release is untouched.
 
 #### `pre_start`
 
-*array of strings.* Commands run in the new release directory after the build and before the switch (same shell semantics and environment as `build`). This is the place for database migrations.
+*array of steps.* Commands run in the new release directory after the build and before the switch (same shell semantics and environment as `build`). This is the place for database migrations.
 
 - Runs only when the release changes (first deploy, or a new release id). It does **not** run for unit-only changes, restarts or rollbacks.
 - If a command fails, the deploy aborts and the old release keeps running.
@@ -334,6 +339,148 @@ on_change = "systemctl reload nginx"
 - A file's content is replaced as a whole; there is no line-level editing. Prefer drop-in directories such as `conf.d/`.
 - Validation errors, reported before anything changes: path not absolute or not clean, duplicate path, not exactly one of `content` / `source`, `source` naming an unknown service or escaping the release, mode not octal, `after` naming an unknown service, an unknown `{{current.<service>}}` in inline content.
 
+## 5b. Steps: conditional commands
+
+`build`, `pre_start` and a task's `run` are lists of **steps**. A step is either a plain string (a shell command, as always) or an inline table that adds conditions:
+
+```toml
+pre_start = [
+  "./bin/api migrate",                                                    # plain command
+  { name = "init db", unless = "psql -lqt | grep -qw mydb", run = "./deploy/init_db.sh" },
+  { name = "seed",    when   = "test -f deploy/seed.sql",   run = "psql mydb -f deploy/seed.sql" },
+  { replace = "/opt/web", with = "/mnt/web", in = ["app/config.py"] },
+]
+```
+
+A single string is also accepted where a list is expected: `pre_start = "./bin/api migrate"`.
+
+| Key | Meaning |
+|---|---|
+| `run` | The shell command. Exactly one of `run` / `replace`. |
+| `unless` | **Guard.** The step is skipped if this command exits 0 ("already done"). Use it for "if this check does not pass, run this". |
+| `when` | **Guard.** The step runs only if this command exits 0. If both guards are given, both must allow it. |
+| `name` | Label for logs and plan output. Not part of the release identity. |
+| `shell` | `"sh"` (default) or `"bash"`, for the step and its guards. Use `bash` for arrays, `[[ ]]`, `pipefail`. |
+| `replace`, `with`, `in`, `optional` | Built-in text patching, below. |
+
+Guards run in the same directory and environment as the step, through the same shell with `-e`. A guard that exits non-zero is a normal "no"; a guard that cannot be started at all (for example `shell = "nosuchshell"`) is an error. Guard output is hidden because failures are expected; set `DEPLOYABLE_DEBUG=1` to see it. Skipped steps are logged (`- skipped "init db", unless: ... (already satisfied)`).
+
+**Guards must not change anything**, because `plan` evaluates the guards of tasks to show you what would run, as the user running `plan`.
+
+### `replace`: patching files, verified
+
+```toml
+{ replace = "/opt/web", with = "/mnt/web", in = ["nebulihost/config.py", "deploy/*.conf"] }
+```
+
+Replaces every occurrence of the literal text in each file (`in` takes paths or globs relative to the working directory, which must stay inside the release). Unlike `sed -i s#a#b#g` it **fails the step** if a pattern matches no file or if a file does not contain the text, so a path that upstream renamed cannot silently leave the old value in place. `optional = true` turns both failures into a log line. File modes are preserved.
+
+### Where conditions apply, and what they do to identity
+
+- Conditions work in `build`, `pre_start` and task `run` lists. File hooks (`validate`, `on_change`) stay plain strings.
+- `build` steps are part of the **release id**, conditions included. A spec that uses only plain strings has exactly the ids it had before steps existed, so upgrading deployable never rebuilds anything. A step's `name` is not part of the id.
+- `pre_start` still runs only when the release changes (section 4.3). If a condition must be re-checked on every apply, for example "the database exists", use a task.
+
+## 5c. `[[task]]`: host preparation that converges
+
+`pre_start` is tied to a release: it runs when a release changes, in that release's directory. That is wrong for host preparation (users, directories, a database) which does not belong to any one service, and which should be repaired if it drifts. A `[[task]]` is that: a command list that is re-checked on every apply.
+
+```toml
+[[task]]
+name = "accounts"
+run = [
+  { unless = "id app", run = "useradd --system --no-create-home app" },
+]
+
+[[task]]
+name   = "database"
+after  = ["accounts"]
+unless = "psql -lqt | cut -d'|' -f1 | grep -qw mydb"      # the existence check
+run    = "createdb mydb && psql mydb -f schema.sql"       # the initialisation
+
+[[service]]
+name  = "api"
+repo  = "..."
+exec  = "./bin/api"
+after = ["database"]            # `after` accepts tasks as well as services
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `name` | string | Required. Same rules as a service name; services and tasks share one namespace. |
+| `run` | steps | Required. A string, or a list of steps (section 5b). |
+| `unless`, `when` | string | Task-level guards, same meaning as on a step. |
+| `shell` | string | Default shell for the task's steps. |
+| `after` | array | Services or tasks that must be done first. |
+| `watch` | array | Services whose new release triggers the task (see below). |
+| `in` | string | Run inside this service's release directory (implies `after`). Without it the working directory is `/`. |
+| `env` | table | Extra environment for the commands. |
+
+Tasks get `ONEBOX_TASK` (and, with `in`, `ONEBOX_SERVICE` and `ONEBOX_RELEASE_DIR`) in their environment, plus `HOME=/root` if unset. They run as root.
+
+### When does a task run?
+
+Exactly one rule applies, in this order:
+
+| The task has | It runs |
+|---|---|
+| `watch` | when a watched service has a release the task has not seen, or the task definition changed. `when`/`unless` then filter. |
+| task-level `when` / `unless` | whenever the guards say so, every apply. |
+| `when`/`unless` on **every** step | whenever **some step** would run. This is the "self-converging" form: no extra guard needed. |
+| none of the above | **once**; again only if its definition (commands, guards, env) changes. |
+
+`plan` shows the verdict and the reason (`+ run: needed: groupadd ...`, or `up to date (every step is already satisfied)`), so a converged server plans to "Nothing to do". At apply time the decision is made again just before the task runs, since earlier tasks and services in the same apply may have changed the answer.
+
+### Ordering
+
+Tasks and services form one dependency graph through `after` (and `watch`/`in` for tasks). **A task with no dependencies runs before any service is deployed** (after packages and dependency-free files). A cycle through a task is a validation error. A `[[file]]` may list a task in `after`.
+
+### State and failure
+
+A successful run is recorded in `state.json` (definition hash, and for `watch` the release ids seen). A failed task records nothing, stops the apply, and is retried on the next one. A task that leaves the spec keeps its history until `deployable apply --prune`, so temporarily removing a "run once" task does not make it run again later. `status` lists tasks.
+
+## 5d. `[vars]` and `[template]`: writing things once
+
+### `[vars]`
+
+```toml
+[vars]
+web_root = "/mnt/web"
+repo     = "git@github.com:you/app.git"
+
+[[service]]
+name = "api"
+repo = "{{vars.repo}}"
+[service.systemd]
+ReadWritePaths = "{{vars.web_root}}"
+```
+
+`{{vars.NAME}}` is replaced by the value **in the spec text, before parsing**, so it works in every string: keys' values, commands, guards, unit settings, file content. An undefined variable is an error. Values may not contain quotes, backslashes, braces or control characters (they could break out of a TOML string), and variables do not nest. Because it is textual, a reference after a value on the same line (a trailing `# comment`) is also replaced, and errors if undefined. Full-line comments are left alone, so they can mention the syntax. `{{current}}` and `{{current.svc}}` are unrelated and untouched.
+
+### `[template.NAME]` and `extends`
+
+A template holds any `[[service]]` keys except `name`. A service with `extends = "NAME"` inherits from it:
+
+```toml
+[template.pyapp]
+repo  = "{{vars.repo}}"
+ref   = "main"
+build = ["python3 -m venv .venv"]          # shared first steps
+
+[[service]]
+name    = "web"
+extends = "pyapp"
+build   = [".venv/bin/pip install -r requirements.txt"]   # appended after the template's
+exec    = "./.venv/bin/gunicorn app:app"
+```
+
+- **Scalars** (`repo`, `ref`, `exec`, `user`, ...): the service's value wins; unset keys are inherited. A boolean such as `submodules` can be turned on by a template but not back off by a service.
+- **Tables** (`env`, `systemd`): merged, the service's keys winning.
+- **Lists** (`build`, `pre_start`, `after`): concatenated, template first. `after` is de-duplicated.
+- Templates cannot extend other templates and cannot set `name` or `extends`.
+
+The merge happens before validation and before the release id is computed, so a service built from a template is identical to one written out in full.
+
 ## 6. The generated unit
 
 For a service with `exec`, deployable writes `/etc/systemd/system/deployable-<name>.service`, then runs `daemon-reload`, `enable` and `restart`. The unit is rendered deterministically, so identical specs give identical files.
@@ -389,6 +536,9 @@ The **release id** is a hash of the resolved source (commit sha or artifact sha2
 | `exec`, `env`, `env_file`, `user`, `after`, `[service.systemd]` | Unit rewritten and service restarted; no rebuild, no `pre_start` |
 | `health_url`, `health_timeout` | Not seen as a change; used the next time that service is deployed |
 | `pre_start` | Not seen as a change; used the next time the release changes |
+| A step in `build` (or its conditions) | New release id: rebuild |
+| A step in `pre_start` | Not seen as a change; used the next time the release changes |
+| A `[[task]]` definition | A run-once task runs again; guard-driven tasks re-check every apply |
 | `name` | Old service becomes an orphan, new one is deployed |
 | A `[[service]]` block deleted | Left running and reported; removed only with `--prune` |
 | `packages` | Missing packages installed |
@@ -414,7 +564,14 @@ Checked on every `plan` and `apply`, before any change is made:
 | `bad health_timeout` | Not a valid duration |
 | `health_url needs exec` | Health check on a files-only service |
 | `after references unknown service` | Dependency typo |
-| `dependency cycle: a -> b -> a` | Circular `after` |
+| `dependency cycle: a -> b -> a` | Circular `after` (services and tasks alike) |
+| `step #N: unknown key ... (valid: ...)` | A misspelled key inside a step table |
+| `a step needs run ... or replace ...` / `set either run or replace` | Malformed step |
+| `shell "zsh" must be "sh" or "bash"` | Unsupported shell |
+| `duplicate name ... (services and tasks share one namespace)` | A task named like a service |
+| `task X: watch references unknown service` | `watch` and `in` take services, not tasks |
+| `{{vars.x}} is used but not defined in [vars]` | Typo in a variable reference |
+| `extends unknown template` | Typo in `extends` |
 
 ## 10. Command-line reference
 
@@ -450,7 +607,7 @@ Flags accepted by all commands, mostly for testing or unusual layouts:
 
 | Path | Purpose |
 |---|---|
-| `/var/lib/deployable/state.json` | Deployment history per service (used by `rollback` and `gc`) and the content hash of every managed file it wrote. Back it up if you rely on rollback. |
+| `/var/lib/deployable/state.json` | Deployment history per service (used by `rollback` and `gc`), the content hash of every managed file it wrote, and what each task last ran. Back it up if you rely on rollback. |
 | `/var/lib/deployable/lock` | Lock file that prevents two runs from overlapping. |
 | `/opt/<name>.<id>/.deployable` | Marker file, written last. It contains `building` while a release is being built and `complete` afterwards. A release directory without `complete` is considered unfinished and is rebuilt. |
 
@@ -507,6 +664,24 @@ build = ["python3 -m venv .venv", ".venv/bin/pip install -r requirements.txt"]
 pre_start = [".venv/bin/python manage.py migrate"]
 exec  = "./.venv/bin/gunicorn app:app -b 127.0.0.1:8000"
 health_url = "http://127.0.0.1:8000/health"
+```
+
+### Database exists? If not, initialise it
+
+```toml
+[[task]]
+name   = "db"
+unless = "runuser -u postgres -- psql -lqt | cut -d'|' -f1 | grep -qw mydb"
+run    = "runuser -u postgres -- createdb mydb"
+```
+
+Or per release, next to the migration (runs only when the release changes):
+
+```toml
+pre_start = [
+  { unless = "test -f /var/lib/app/.initialised", run = "./deploy/init_db.sh && touch /var/lib/app/.initialised" },
+  "./bin/api migrate",
+]
 ```
 
 ### Several services with ordering

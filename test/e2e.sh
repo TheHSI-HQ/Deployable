@@ -89,7 +89,7 @@ ob rollback web
 
 echo "--- unit change only (no rebuild)"
 sed -i 's/PORT = "8080"/PORT = "9090"/' "$T/app.toml"
-ob plan -f "$T/app.toml" | grep -q "update systemd unit" || fail "plan should show unit update"
+ob plan -f "$T/app.toml" | grep >/dev/null "update systemd unit" || fail "plan should show unit update"
 
 echo "--- prune orphan"
 cat > "$T/min.toml" <<TOML
@@ -175,21 +175,21 @@ grep -q "^ok v2" "$T/etc/site.conf" || fail "old content not restored after fail
 echo "--- files: source updates when the service release changes"
 mkfilespec
 echo 4 > "$T/web/VERSION"; git -C "$T/web" commit -qam v4
-ob plan -f "$T/files.toml" | grep -q "re-render from web:VERSION" || fail "plan should show pending re-render"
+ob plan -f "$T/files.toml" | grep >/dev/null "re-render from web:VERSION" || fail "plan should show pending re-render"
 ob apply -f "$T/files.toml" >/dev/null
 [ "$(cat "$T/etc/version.conf")" = "4" ] || fail "version.conf should follow the new release"
 [ "$(count reload-version)" = 2 ] || fail "on_change after source change"
 
 echo "--- files: drift is repaired"
 echo tampered > "$T/etc/version.conf"
-ob plan -f "$T/files.toml" | grep -q "update file" || fail "plan should show drift"
+ob plan -f "$T/files.toml" | grep >/dev/null "update file" || fail "plan should show drift"
 ob apply -f "$T/files.toml" >/dev/null
 [ "$(cat "$T/etc/version.conf")" = "4" ] || fail "drift not repaired"
 
 echo "--- files: --prune removes unmodified file (and reloads), keeps modified one"
 echo "locally edited" > "$T/etc/version.conf"
 WITH_SITE=0 WITH_VERSION=0 mkfilespec
-ob plan -f "$T/files.toml" | grep -q "not in spec" || fail "plan should report orphan files"
+ob plan -f "$T/files.toml" | grep >/dev/null "not in spec" || fail "plan should report orphan files"
 ob apply -f "$T/files.toml" >/dev/null
 [ -e "$T/etc/site.conf" ] || fail "orphan must be kept without --prune"
 BEFORE=$(count reload)
@@ -197,13 +197,126 @@ ob apply -f "$T/files.toml" --prune >/dev/null
 [ ! -e "$T/etc/site.conf" ] || fail "site.conf should be removed by --prune"
 [ "$(count reload)" = $((BEFORE+1)) ] || fail "on_change should run after removal"
 [ -e "$T/etc/version.conf" ] || fail "externally modified file must be left in place"
-ob status | grep -q "root.conf" || fail "status should list managed files"
+ob status | grep >/dev/null "root.conf" || fail "status should list managed files"
+
+echo "=== tasks, conditional steps, replace, vars, templates"
+mkrepo app
+printf 'root=/opt/web\n' > "$T/app/config.py"; printf '#!/bin/sh\nsleep 1000\n' > "$T/app/run.sh"
+git -C "$T/app" add -A; git -C "$T/app" commit -qm init
+W=$T/webroot; O=$T/order.log; : > "$O"
+lines() { [ -e "$1" ] && wc -l < "$1" || echo 0; }
+cat > "$T/tasks.toml" <<TOML
+[vars]
+webroot = "$W"
+
+[template.app]
+repo  = "$T/app"
+ref   = "main"
+build = [{ replace = "/opt/web", with = "{{vars.webroot}}", in = ["config.py"] }]
+health_timeout = "6s"
+
+[[task]]
+name = "bootstrap"                       # no guard, no watch: runs once
+run  = ["echo bootstrap >> $O", "echo x >> $T/boot.log"]
+
+[[task]]
+name   = "mkroot"                        # guard only: converges on every apply
+unless = "test -d {{vars.webroot}}"
+run    = ["mkdir -p {{vars.webroot}}", "echo mkroot >> $O", "echo x >> $T/mk.log"]
+
+[[service]]
+name    = "app"
+extends = "app"
+exec    = "/bin/sh {{current}}/run.sh"
+after   = ["bootstrap", "mkroot"]
+pre_start = [
+  { name = "init db", unless = "test -f $T/db.inited", run = "touch $T/db.inited; echo init >> $O; echo x >> $T/init.log" },
+  { name = "never", when = "false", run = "echo never >> $O" },
+]
+
+[[task]]
+name  = "post"                           # watch: runs after each new release of app
+watch = ["app"]
+run   = "echo post >> $O; echo x >> $T/post.log"
+TOML
+
+ob plan -f "$T/tasks.toml" > "$T/tp.out"
+grep >/dev/null "task bootstrap" "$T/tp.out" || fail "plan should list tasks"
+grep >/dev/null "run: first run" "$T/tp.out" || fail "plan should explain why the task runs"
+grep >/dev/null "unless: test -d $W" "$T/tp.out" || fail "plan should show the guard that triggers"
+[ ! -e "$T/boot.log" ] || fail "plan must not run tasks"
+[ ! -e "$T/state/state.json" ] || ! grep >/dev/null '"bootstrap"' "$T/state/state.json" || fail "plan must not record tasks"
+
+ob apply -f "$T/tasks.toml" > "$T/ta1.out"
+[ "$(tr '\n' ' ' < "$O")" = "bootstrap mkroot init post " ] || fail "tasks/steps ran in the wrong order: $(tr '\n' ' ' < "$O")"
+grep >/dev/null "skipped \"never\"" "$T/ta1.out" || fail "a step whose when-guard fails must be logged as skipped"
+grep >/dev/null "root=$W" "$T/opt/app/current/config.py" || fail "replace step did not patch the release"
+[ -d "$W" ] || fail "mkroot did not run"
+
+echo "--- tasks: second apply is a no-op"
+ob apply -f "$T/tasks.toml" > "$T/ta2.out"
+grep >/dev/null "Nothing to do" "$T/ta2.out" || fail "second apply should be a no-op"
+[ "$(lines "$T/boot.log")" = 1 ] && [ "$(lines "$T/mk.log")" = 1 ] && [ "$(lines "$T/post.log")" = 1 ] || fail "nothing should re-run"
+
+echo "--- tasks: a guard-only task heals drift, a once task does not repeat"
+rmdir "$W"
+ob plan -f "$T/tasks.toml" | tee "$T/tp2.out" >/dev/null
+grep >/dev/null "task mkroot:" "$T/tp2.out" || fail "plan should show the drifted task"
+ob apply -f "$T/tasks.toml" >/dev/null
+[ -d "$W" ] && [ "$(lines "$T/mk.log")" = 2 ] || fail "mkroot should have run again"
+[ "$(lines "$T/boot.log")" = 1 ] || fail "bootstrap must stay once"
+
+echo "--- tasks: a changed definition re-runs a once task"
+sed -i 's/echo bootstrap >> /echo bootstrap2 >> /' "$T/tasks.toml"
+ob apply -f "$T/tasks.toml" >/dev/null
+[ "$(lines "$T/boot.log")" = 2 ] || fail "changed once-task should run again"
+
+echo "--- steps: a new release runs watch tasks but not satisfied guards"
+echo "# v2" >> "$T/app/config.py"; git -C "$T/app" commit -qam v2
+ob apply -f "$T/tasks.toml" >/dev/null
+[ "$(lines "$T/post.log")" = 2 ] || fail "watch task should run for the new release"
+[ "$(lines "$T/init.log")" = 1 ] || fail "satisfied unless-guard must skip the init step"
+
+echo "--- replace: loud failure keeps the old release"
+BEFORE=$(readlink "$T/opt/app/current")
+printf 'root=/somewhere/else\n' > "$T/app/config.py"; git -C "$T/app" commit -qam v3
+if ob apply -f "$T/tasks.toml" > "$T/ta3.out" 2>&1; then fail "replace on a file without the text must fail the build"; fi
+grep >/dev/null "not found in config.py" "$T/ta3.out" || fail "failure should say what was not found"
+[ "$(readlink "$T/opt/app/current")" = "$BEFORE" ] || fail "old release must stay live"
+[ "$(lines "$T/post.log")" = 2 ] || fail "watch task must not run for a failed release"
+printf 'root=/opt/web\n' > "$T/app/config.py"; git -C "$T/app" commit -qam v4
+ob apply -f "$T/tasks.toml" >/dev/null
+[ "$(lines "$T/post.log")" = 3 ] || fail "watch task should run once the release succeeds"
+
+echo "--- tasks: status lists them"
+ob status | grep >/dev/null "bootstrap" || fail "status should list tasks"
+
+echo "--- tasks: a failing task stops the apply and is retried"
+cat > "$T/tfail.toml" <<TOML
+[[task]]
+name = "flaky"
+run  = "test -f $T/flaky.ok"
+TOML
+if ob apply -f "$T/tfail.toml" >/dev/null 2>&1; then fail "failing task must fail the apply"; fi
+touch "$T/flaky.ok"
+ob apply -f "$T/tfail.toml" >/dev/null || fail "failed task should be retried and now pass"
+
+echo "--- tasks: a task that left the spec is kept until --prune"
+grep >/dev/null '"bootstrap"' "$T/state/state.json" || fail "history of a task not in the spec must be kept"
+ob plan -f "$T/tfail.toml" | grep >/dev/null "task bootstrap: not in spec" || fail "plan should report orphan tasks"
+ob apply -f "$T/tfail.toml" --prune >/dev/null
+if grep >/dev/null '"bootstrap"' "$T/state/state.json"; then fail "--prune should forget the task"; fi
+grep >/dev/null '"flaky"' "$T/state/state.json" || fail "tasks still in the spec must be kept"
+
+echo "--- vars: an undefined variable is rejected before anything runs"
+printf '[[task]]\nname = "t"\nrun = "echo {{vars.nope}}"\n' > "$T/badvar.toml"
+if ob plan -f "$T/badvar.toml" >/dev/null 2>&1; then fail "undefined var must fail"; fi
 
 if command -v dpkg-query >/dev/null; then
   echo "--- packages: --upgrade-packages shows up in plan only when asked"
   printf 'packages = ["dpkg"]\n' > "$T/pk.toml"
-  ob plan -f "$T/pk.toml" | grep -q "upgrade dpkg" && fail "no upgrade without the flag"
-  ob plan -f "$T/pk.toml" --upgrade-packages | grep -q "upgrade dpkg" || fail "upgrade should be planned with the flag"
+  ob plan -f "$T/pk.toml" | grep >/dev/null "upgrade dpkg" && fail "no upgrade without the flag"
+  ob plan -f "$T/pk.toml" --upgrade-packages | grep >/dev/null "upgrade dpkg" || fail "upgrade should be planned with the flag"
 fi
 
 echo "ALL E2E CHECKS PASSED"

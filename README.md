@@ -50,6 +50,20 @@ Flags for testing / odd layouts: `--opt-dir`, `--state-dir`, `--unit-dir`, `--no
 - `env` for plain values, `env_file` for secrets (must exist; keep it out of git, mode 0600).
 - `packages = [...]` installed first via apt, dnf/yum, or apk.
 
+## Conditional steps, tasks, vars and templates
+
+`build`, `pre_start` and task `run` lists accept plain strings **or** tables with conditions, so "if this check fails, run that" needs no shell gymnastics:
+
+```toml
+pre_start = [
+  { name = "init db", unless = "psql -lqt | grep -qw mydb", run = "./deploy/init_db.sh" },
+  "./bin/api migrate",
+  { replace = "/opt/web", with = "/mnt/web", in = ["app/config.py"] },   # like sed, but fails if nothing matched
+]
+```
+
+`[[task]]` is host preparation (users, directories, a database) that is re-checked on every apply, ordered with `after` like a service, and shown in `plan`. `[vars]` (`{{vars.x}}` anywhere in the spec) and `[template.x]` + `extends = "x"` remove copy-paste between services. See SPEC.md sections 5b to 5d.
+
 ## Managed files (`[[file]]`)
 
 For config that lives outside `/opt` (nginx sites, sysctl drop-ins, logrotate rules):
@@ -92,7 +106,7 @@ Zero-downtime switching (restart has a short gap; put Caddy/socket activation in
 ```sh
 go test ./...
 go build -o deployable .
-test/e2e.sh ./deployable      # full flow against a fake systemctl: deploy, idempotency, failed-release rollback, prune
+sudo test/e2e.sh ./deployable # (needs root) full flow against a fake systemctl: deploy, idempotency, failed-release rollback, prune
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the unit tests, the e2e script and shellcheck on every push and pull request.

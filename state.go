@@ -51,12 +51,13 @@ type FileState struct {
 type State struct {
 	Services map[string]*SvcState  `json:"services"`
 	Files    map[string]*FileState `json:"files,omitempty"`
+	Tasks    map[string]*TaskState `json:"tasks,omitempty"`
 }
 
 func (c *Ctx) statePath() string { return filepath.Join(c.StateDir, "state.json") }
 
 func (c *Ctx) LoadState() (*State, error) {
-	st := &State{Services: map[string]*SvcState{}, Files: map[string]*FileState{}}
+	st := &State{Services: map[string]*SvcState{}, Files: map[string]*FileState{}, Tasks: map[string]*TaskState{}}
 	b, err := os.ReadFile(c.statePath())
 	if errors.Is(err, os.ErrNotExist) {
 		return st, nil
@@ -72,6 +73,9 @@ func (c *Ctx) LoadState() (*State, error) {
 	}
 	if st.Files == nil {
 		st.Files = map[string]*FileState{}
+	}
+	if st.Tasks == nil {
+		st.Tasks = map[string]*TaskState{}
 	}
 	return st, nil
 }

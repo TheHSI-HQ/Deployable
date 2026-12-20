@@ -32,11 +32,8 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 	releaseChanged := p.Live == nil || p.Live.ID != p.ID
 	if releaseChanged && len(s.PreStart) > 0 {
 		dir := c.releaseDir(s.Name, p.ID)
-		env := buildEnv(s, dir)
-		for _, line := range s.PreStart {
-			if err := runShell(s.Name, dir, env, line); err != nil {
-				return fmt.Errorf("pre_start failed (old release still running): %w", err)
-			}
+		if err := runSteps(s.Name, dir, buildEnv(s, dir), s.PreStart, ""); err != nil {
+			return fmt.Errorf("pre_start failed (old release still running): %w", err)
 		}
 	}
 	target := &Deployment{ID: p.ID, Rev: p.Rev, Unit: p.Unit, At: time.Now().UTC(),
@@ -286,6 +283,24 @@ func (c *Ctx) StatusFiles(st *State) {
 			state = "modified"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", p, short(st.Files[p].SHA256), state)
+	}
+	tw.Flush()
+}
+
+func (c *Ctx) StatusTasks(st *State) {
+	if len(st.Tasks) == 0 {
+		return
+	}
+	names := make([]string, 0, len(st.Tasks))
+	for n := range st.Tasks {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	fmt.Println()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "TASK\tDEFINITION\tLAST RUN")
+	for _, n := range names {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", n, short(st.Tasks[n].Hash), st.Tasks[n].At.Local().Format("2006-01-02 15:04"))
 	}
 	tw.Flush()
 }

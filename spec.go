@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -17,10 +18,13 @@ import (
 
 // Spec is the desired state of one server.
 type Spec struct {
-	Settings Settings  `toml:"settings"`
-	Packages []string  `toml:"packages"`
-	Services []Service `toml:"service"`
-	Files    []File    `toml:"file"`
+	Vars      map[string]string  `toml:"vars"` // {{vars.NAME}} is replaced everywhere in the spec text
+	Settings  Settings           `toml:"settings"`
+	Packages  []string           `toml:"packages"`
+	Templates map[string]Service `toml:"template"` // reusable service defaults, used via extends
+	Services  []Service          `toml:"service"`
+	Tasks     []Task             `toml:"task"`
+	Files     []File             `toml:"file"`
 }
 
 // File is a managed file outside the release directories (e.g. an nginx
@@ -83,7 +87,8 @@ type Settings struct {
 // Service is one deployable component: a source (git repo or artifact),
 // an optional build, and optionally a systemd service that runs it.
 type Service struct {
-	Name string `toml:"name"`
+	Name    string `toml:"name"`
+	Extends string `toml:"extends"` // name of a [template.x] to inherit unset keys from
 
 	// Source: either a git repo (+ref) or a prebuilt artifact (+sha256).
 	Repo       string `toml:"repo"`
@@ -94,8 +99,8 @@ type Service struct {
 	SHA256          string `toml:"sha256"`
 	StripComponents int    `toml:"strip_components"`
 
-	Build    []string `toml:"build"`     // run in the release dir after checkout
-	PreStart []string `toml:"pre_start"` // run in the new release dir before switching (migrations)
+	Build    Steps `toml:"build"`     // run in the release dir after checkout
+	PreStart Steps `toml:"pre_start"` // run in the new release dir before switching (migrations)
 
 	// Runtime. If Exec is empty the service is "files only" (no unit).
 	Exec    string            `toml:"exec"`
@@ -126,16 +131,17 @@ func (sp *Spec) Validate() error {
 	if sp.Settings.KeepReleases <= 0 {
 		sp.Settings.KeepReleases = 3
 	}
-	seen := map[string]bool{}
+	seen := map[string]bool{} // services
+	all := map[string]bool{}  // services and tasks share one namespace
 	for i := range sp.Services {
 		s := &sp.Services[i]
 		if !nameRe.MatchString(s.Name) {
 			return fmt.Errorf("service #%d: name %q must match %s", i+1, s.Name, nameRe)
 		}
-		if seen[s.Name] {
+		if all[s.Name] {
 			return fmt.Errorf("duplicate service name %q", s.Name)
 		}
-		seen[s.Name] = true
+		seen[s.Name], all[s.Name] = true, true
 		switch {
 		case s.Repo != "" && s.Artifact != "":
 			return fmt.Errorf("service %s: set either repo or artifact, not both", s.Name)
@@ -154,21 +160,41 @@ func (sp *Spec) Validate() error {
 		if s.HealthURL != "" && s.IsFilesOnly() {
 			return fmt.Errorf("service %s: health_url needs exec", s.Name)
 		}
+		if err := s.Build.validate("service " + s.Name + ": build"); err != nil {
+			return err
+		}
+		if err := s.PreStart.validate("service " + s.Name + ": pre_start"); err != nil {
+			return err
+		}
+	}
+	for i, t := range sp.Tasks {
+		if !nameRe.MatchString(t.Name) {
+			return fmt.Errorf("task #%d: name %q must match %s", i+1, t.Name, nameRe)
+		}
+		if all[t.Name] {
+			return fmt.Errorf("duplicate name %q (services and tasks share one namespace)", t.Name)
+		}
+		all[t.Name] = true
 	}
 	for _, s := range sp.Services {
 		for _, a := range s.After {
-			if !seen[a] {
-				return fmt.Errorf("service %s: after references unknown service %q", s.Name, a)
+			if !all[a] {
+				return fmt.Errorf("service %s: after references unknown service or task %q", s.Name, a)
 			}
 		}
 	}
-	if _, err := sp.Ordered(); err != nil {
+	for _, t := range sp.Tasks {
+		if err := t.validate(seen, all); err != nil {
+			return err
+		}
+	}
+	if _, err := sp.OrderedNodes(); err != nil {
 		return err
 	}
-	return sp.validateFiles(seen)
+	return sp.validateFiles(seen, all)
 }
 
-func (sp *Spec) validateFiles(services map[string]bool) error {
+func (sp *Spec) validateFiles(services, all map[string]bool) error {
 	paths := map[string]bool{}
 	for i, f := range sp.Files {
 		if !filepath.IsAbs(f.Path) || filepath.Clean(f.Path) != f.Path || f.Path == "/" {
@@ -194,8 +220,8 @@ func (sp *Spec) validateFiles(services map[string]bool) error {
 			return fmt.Errorf("file %s: mode %q must be octal like 0644", f.Path, f.Mode)
 		}
 		for _, a := range f.After {
-			if !services[a] {
-				return fmt.Errorf("file %s: after references unknown service %q", f.Path, a)
+			if !all[a] {
+				return fmt.Errorf("file %s: after references unknown service or task %q", f.Path, a)
 			}
 		}
 		if f.Template && f.Content != nil {
@@ -211,13 +237,26 @@ func (sp *Spec) validateFiles(services map[string]bool) error {
 
 var shaRe64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// Ordered returns services in dependency order (After first), stable otherwise.
-func (sp *Spec) Ordered() ([]Service, error) {
-	byName := map[string]Service{}
+// node is one schedulable unit of an apply: a service or a task.
+type node struct {
+	Task bool
+	Name string
+}
+
+// OrderedNodes returns services and tasks in dependency order. Tasks come
+// first (in declaration order) and pull in whatever they depend on; then the
+// services, in declaration order. A task with no dependencies therefore runs
+// before any service is deployed.
+func (sp *Spec) OrderedNodes() ([]node, error) {
+	services := map[string]Service{}
+	tasks := map[string]Task{}
 	for _, s := range sp.Services {
-		byName[s.Name] = s
+		services[s.Name] = s
 	}
-	var out []Service
+	for _, t := range sp.Tasks {
+		tasks[t.Name] = t
+	}
+	var out []node
 	state := map[string]int{} // 1 = visiting, 2 = done
 	var visit func(name string, path []string) error
 	visit = func(name string, path []string) error {
@@ -228,21 +267,51 @@ func (sp *Spec) Ordered() ([]Service, error) {
 			return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), name)
 		}
 		state[name] = 1
-		s := byName[name]
-		deps := append([]string(nil), s.After...)
-		sort.Strings(deps)
+		var deps []string
+		n := node{Name: name}
+		if t, ok := tasks[name]; ok {
+			n.Task = true
+			deps = t.deps()
+		} else {
+			deps = append(deps, services[name].After...)
+			sort.Strings(deps)
+		}
 		for _, d := range deps {
 			if err := visit(d, append(path, name)); err != nil {
 				return err
 			}
 		}
 		state[name] = 2
-		out = append(out, s)
+		out = append(out, n)
 		return nil
+	}
+	for _, t := range sp.Tasks {
+		if err := visit(t.Name, nil); err != nil {
+			return nil, err
+		}
 	}
 	for _, s := range sp.Services {
 		if err := visit(s.Name, nil); err != nil {
 			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Ordered returns the services in dependency order (After first), stable otherwise.
+func (sp *Spec) Ordered() ([]Service, error) {
+	nodes, err := sp.OrderedNodes()
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]Service{}
+	for _, s := range sp.Services {
+		byName[s.Name] = s
+	}
+	var out []Service
+	for _, n := range nodes {
+		if !n.Task {
+			out = append(out, byName[n.Name])
 		}
 	}
 	return out, nil
@@ -256,22 +325,168 @@ func LoadSpec(src string) (*Spec, error) {
 	if err != nil {
 		return nil, err
 	}
+	text, err := expandVars(string(data))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", src, err)
+	}
 	var sp Spec
-	md, err := toml.Decode(string(data), &sp)
+	md, err := toml.Decode(text, &sp)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", src, err)
 	}
-	if u := md.Undecoded(); len(u) > 0 {
-		keys := make([]string, len(u))
-		for i, k := range u {
-			keys[i] = k.String()
+	var unknown []string
+	for _, k := range md.Undecoded() {
+		if insideSteps(k) { // validated by Steps.UnmarshalTOML itself
+			continue
 		}
-		return nil, fmt.Errorf("unknown keys in spec: %s", strings.Join(keys, ", "))
+		unknown = append(unknown, k.String())
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("unknown keys in spec: %s", strings.Join(unknown, ", "))
+	}
+	if err := sp.applyTemplates(); err != nil {
+		return nil, err
 	}
 	if err := sp.Validate(); err != nil {
 		return nil, err
 	}
 	return &sp, nil
+}
+
+// insideSteps reports whether a key lies inside a Steps value (build,
+// pre_start, a task's run), which the TOML library cannot see into.
+func insideSteps(k toml.Key) bool {
+	switch {
+	case len(k) >= 3 && k[0] == "service" && (k[1] == "build" || k[1] == "pre_start"):
+		return true
+	case len(k) >= 3 && k[0] == "task" && k[1] == "run":
+		return true
+	case len(k) >= 4 && k[0] == "template" && (k[2] == "build" || k[2] == "pre_start"):
+		return true
+	}
+	return false
+}
+
+var varRefRe = regexp.MustCompile(`\{\{\s*vars\.([A-Za-z0-9_-]+)\s*\}\}`)
+
+// expandVars replaces {{vars.NAME}} with the value from [vars] throughout the
+// spec text, before it is parsed (except on full-line comments). Values are restricted to characters that
+// cannot break out of a TOML string.
+func expandVars(text string) (string, error) {
+	var head struct {
+		Vars map[string]string `toml:"vars"`
+	}
+	if _, err := toml.Decode(text, &head); err != nil {
+		return "", fmt.Errorf("parse: %w", err)
+	}
+	for k, v := range head.Vars {
+		if !varNameRe.MatchString(k) {
+			return "", fmt.Errorf("vars.%s: name must match %s", k, varNameRe)
+		}
+		if strings.ContainsAny(v, "\"'\\{}") || strings.IndexFunc(v, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return "", fmt.Errorf("vars.%s: value must not contain quotes, backslashes, braces or control characters", k)
+		}
+	}
+	var missing string
+	expand := func(line string) string {
+		return varRefRe.ReplaceAllStringFunc(line, func(m string) string {
+			name := varRefRe.FindStringSubmatch(m)[1]
+			v, ok := head.Vars[name]
+			if !ok && missing == "" {
+				missing = name
+			}
+			return v
+		})
+	}
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		// Full-line comments are left alone, so they can mention the syntax.
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			continue
+		}
+		lines[i] = expand(l)
+	}
+	if missing != "" {
+		return "", fmt.Errorf("{{vars.%s}} is used but not defined in [vars]", missing)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+var varNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// applyTemplates fills each service that says `extends = "x"` from
+// [template.x]: scalar keys the service leaves unset are inherited, tables
+// (env, systemd) are merged with the service winning, and lists (build,
+// pre_start, after) are concatenated, template first, so a service adds its
+// own steps after the shared ones. Booleans cannot be switched back to false
+// by a service.
+func (sp *Spec) applyTemplates() error {
+	for name, t := range sp.Templates {
+		if !nameRe.MatchString(name) {
+			return fmt.Errorf("template name %q must match %s", name, nameRe)
+		}
+		if t.Name != "" || t.Extends != "" {
+			return fmt.Errorf("template %s: name and extends are not allowed in a template", name)
+		}
+	}
+	for i := range sp.Services {
+		s := &sp.Services[i]
+		if s.Extends == "" {
+			continue
+		}
+		t, ok := sp.Templates[s.Extends]
+		if !ok {
+			return fmt.Errorf("service %s: extends unknown template %q", s.Name, s.Extends)
+		}
+		mergeService(s, t)
+	}
+	return nil
+}
+
+func mergeService(dst *Service, tpl Service) {
+	dv, tv := reflect.ValueOf(dst).Elem(), reflect.ValueOf(tpl)
+	for i := 0; i < dv.NumField(); i++ {
+		switch dv.Type().Field(i).Name {
+		case "Name", "Extends":
+			continue
+		}
+		d, t := dv.Field(i), tv.Field(i)
+		switch d.Kind() {
+		case reflect.Map:
+			if t.Len() == 0 {
+				continue
+			}
+			m := reflect.MakeMapWithSize(d.Type(), t.Len()+d.Len())
+			for _, k := range t.MapKeys() {
+				m.SetMapIndex(k, t.MapIndex(k))
+			}
+			for _, k := range d.MapKeys() {
+				m.SetMapIndex(k, d.MapIndex(k))
+			}
+			d.Set(m)
+		case reflect.Slice:
+			if t.Len() == 0 {
+				continue
+			}
+			m := reflect.AppendSlice(reflect.AppendSlice(reflect.MakeSlice(d.Type(), 0, t.Len()+d.Len()), t), d)
+			if d.Type().Elem().Kind() == reflect.String { // e.g. after: no duplicates
+				seen := map[string]bool{}
+				u := reflect.MakeSlice(d.Type(), 0, m.Len())
+				for j := 0; j < m.Len(); j++ {
+					if k := m.Index(j).String(); !seen[k] {
+						seen[k] = true
+						u = reflect.Append(u, m.Index(j))
+					}
+				}
+				m = u
+			}
+			d.Set(m)
+		default:
+			if d.IsZero() {
+				d.Set(t)
+			}
+		}
+	}
 }
 
 func readSpecBytes(src string) ([]byte, error) {

@@ -43,7 +43,7 @@ func TestOrderedPutsDependenciesFirst(t *testing.T) {
 }
 
 func TestReleaseIDStableAndSensitive(t *testing.T) {
-	s := Service{Name: "a", Repo: "r", Build: []string{"make"}}
+	s := Service{Name: "a", Repo: "r", Build: Steps{{Run: "make"}}}
 	if ReleaseID(s, "abc") != ReleaseID(s, "abc") {
 		t.Fatal("id must be deterministic")
 	}
@@ -51,7 +51,7 @@ func TestReleaseIDStableAndSensitive(t *testing.T) {
 		t.Fatal("id must depend on rev")
 	}
 	s2 := s
-	s2.Build = []string{"make all"}
+	s2.Build = Steps{{Run: "make all"}}
 	if ReleaseID(s, "abc") == ReleaseID(s2, "abc") {
 		t.Fatal("id must depend on build")
 	}

@@ -156,6 +156,7 @@ func dispatch(cmd string, args []string) error {
 		}
 		f.ctx.Status(st)
 		f.ctx.StatusFiles(st)
+		f.ctx.StatusTasks(st)
 		return nil
 
 	case "rollback":

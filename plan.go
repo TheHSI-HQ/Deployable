@@ -14,8 +14,10 @@ type Plan struct {
 	Services    []svcPlan
 	IDs         map[string]string // service -> planned release id
 	Files       []filePlan
+	Tasks       []taskPlan
 	Orphans     []string // services in state but not in spec
 	OrphanFiles []string // files in state but not in spec
+	OrphanTasks []string // tasks in state but not in spec
 }
 
 // Empty reports whether apply would do nothing. Orphans only count when
@@ -24,7 +26,7 @@ func (p *Plan) Empty(prune bool) bool {
 	if len(p.Missing) > 0 || len(p.Upgrade) > 0 {
 		return false
 	}
-	if prune && (len(p.Orphans) > 0 || len(p.OrphanFiles) > 0) {
+	if prune && (len(p.Orphans) > 0 || len(p.OrphanFiles) > 0 || len(p.OrphanTasks) > 0) {
 		return false
 	}
 	for _, s := range p.Services {
@@ -34,6 +36,11 @@ func (p *Plan) Empty(prune bool) bool {
 	}
 	for _, f := range p.Files {
 		if len(f.Changes) > 0 {
+			return false
+		}
+	}
+	for _, t := range p.Tasks {
+		if t.Due {
 			return false
 		}
 	}
@@ -122,6 +129,13 @@ func (c *Ctx) BuildPlan(sp *Spec, st *State) (*Plan, error) {
 		}
 		p.Files = append(p.Files, fp)
 	}
+	for _, t := range sp.Tasks {
+		tp, err := c.planTask(t, st, p.IDs)
+		if err != nil {
+			return nil, err
+		}
+		p.Tasks = append(p.Tasks, tp)
+	}
 	inSpec := map[string]bool{}
 	for _, s := range sp.Services {
 		inSpec[s.Name] = true
@@ -142,6 +156,16 @@ func (c *Ctx) BuildPlan(sp *Spec, st *State) (*Plan, error) {
 		}
 	}
 	sort.Strings(p.OrphanFiles)
+	taskInSpec := map[string]bool{}
+	for _, t := range sp.Tasks {
+		taskInSpec[t.Name] = true
+	}
+	for name := range st.Tasks {
+		if !taskInSpec[name] {
+			p.OrphanTasks = append(p.OrphanTasks, name)
+		}
+	}
+	sort.Strings(p.OrphanTasks)
 	return p, nil
 }
 
@@ -175,6 +199,17 @@ func (p *Plan) Print(prune bool) {
 			logf("  %s", c)
 		}
 	}
+	for _, t := range p.Tasks {
+		if !t.Due {
+			logf("task %s: up to date (%s)", t.T.Name, t.Skip)
+			continue
+		}
+		changed++
+		logf("task %s:", t.T.Name)
+		for _, c := range t.Changes {
+			logf("  %s", c)
+		}
+	}
 	for _, o := range p.Orphans {
 		if prune {
 			logf("service %s: - remove (not in spec)", o)
@@ -189,10 +224,17 @@ func (p *Plan) Print(prune bool) {
 			logf("file %s: not in spec (kept; use --prune to remove)", o)
 		}
 	}
-	logf("\nPlan: %d resource(s) to change, %d unchanged.", changed, len(p.Services)+len(p.Files)-changed)
+	for _, o := range p.OrphanTasks {
+		if prune {
+			logf("task %s: - forget (not in spec)", o)
+		} else {
+			logf("task %s: not in spec (history kept; use --prune to forget)", o)
+		}
+	}
+	logf("\nPlan: %d resource(s) to change, %d unchanged.", changed, len(p.Services)+len(p.Files)+len(p.Tasks)-changed)
 }
 
-// Apply runs: packages -> files without dependencies -> services in
+// Apply runs: packages -> files without dependencies -> tasks and services in
 // dependency order, each followed by the files that were waiting on it.
 func (c *Ctx) Apply(sp *Spec, st *State, p *Plan, prune bool) error {
 	if len(p.Missing) > 0 {
@@ -238,19 +280,47 @@ func (c *Ctx) Apply(sp *Spec, st *State, p *Plan, prune bool) error {
 	if err := runFiles(); err != nil {
 		return err
 	}
+	nodes, err := sp.OrderedNodes()
+	if err != nil {
+		return err
+	}
+	svcPlans := map[string]svcPlan{}
 	for _, s := range p.Services {
-		if len(s.Changes) > 0 {
-			if err := c.deploy(s, st, sp.Settings.KeepReleases); err != nil {
-				return fmt.Errorf("service %s: %w", s.Svc.Name, err)
+		svcPlans[s.Svc.Name] = s
+	}
+	tasks := map[string]Task{}
+	for _, t := range sp.Tasks {
+		tasks[t.Name] = t
+	}
+	for _, n := range nodes {
+		if n.Task {
+			if err := c.runTask(tasks[n.Name], st, p.IDs); err != nil {
+				return err
 			}
+		} else {
+			s := svcPlans[n.Name]
+			if len(s.Changes) > 0 {
+				if err := c.deploy(s, st, sp.Settings.KeepReleases); err != nil {
+					return fmt.Errorf("service %s: %w", s.Svc.Name, err)
+				}
+			}
+			c.gcService(s.Svc.Name, st.Services[s.Svc.Name])
 		}
-		c.gcService(s.Svc.Name, st.Services[s.Svc.Name])
-		done[s.Svc.Name] = true
+		done[n.Name] = true
 		if err := runFiles(); err != nil {
 			return err
 		}
 	}
 	if prune {
+		if len(p.OrphanTasks) > 0 {
+			for _, name := range p.OrphanTasks {
+				logf("==> forgetting task %s", name)
+				delete(st.Tasks, name)
+			}
+			if err := c.SaveState(st); err != nil {
+				return err
+			}
+		}
 		for _, o := range p.Orphans {
 			c.removeService(o, st)
 		}

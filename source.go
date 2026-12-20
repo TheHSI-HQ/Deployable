@@ -64,7 +64,7 @@ func ResolveRev(s Service) (string, error) {
 func ReleaseID(s Service, rev string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%v\x00%d\x00", rev, s.Repo, s.Artifact, s.Submodules, s.StripComponents)
-	for _, b := range s.Build {
+	for _, b := range s.Build.hashLines() {
 		fmt.Fprintf(h, "%s\n", b)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:10]
@@ -124,11 +124,9 @@ func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
 		return err
 	}
 	env := buildEnv(s, dir)
-	for _, line := range s.Build {
-		if err := runShell(s.Name, dir, env, line); err != nil {
-			os.RemoveAll(dir)
-			return fmt.Errorf("build failed (old release untouched): %w", err)
-		}
+	if err := runSteps(s.Name, dir, env, s.Build, ""); err != nil {
+		os.RemoveAll(dir)
+		return fmt.Errorf("build failed (old release untouched): %w", err)
 	}
 	return os.WriteFile(filepath.Join(dir, markerFile), []byte("complete\n"), 0o644)
 }
