@@ -67,3 +67,16 @@ template  = true                         # expands {{current.<service>}} -> /opt
 mode      = "0644"
 validate  = "nginx -t"                   # runs after the file is written; failure reverts it
 on_change = "systemctl reload nginx"     # runs when the content changed; failure reverts it
+
+# A scheduled job that only needs two directories of a private monorepo.
+# Uncomment to use; [[setup_deploykey]] creates the SSH key on first apply.
+# [[setup_deploykey]]
+#
+# [[service]]
+# name  = "cleanup"
+# repo  = "git@github.com:you/mono.git"
+# paths = ["worker", "lib"]
+# exec  = "./worker/cleanup.sh"
+# [service.timer]
+# OnCalendar = "daily"
+# Persistent = "true"

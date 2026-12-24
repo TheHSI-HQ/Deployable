@@ -124,6 +124,11 @@ func dispatch(cmd string, args []string) error {
 			}
 			defer unlock()
 		}
+		// Before the plan: planning already needs access to the repos.
+		ready, err := c.SetupDeployKeys(sp, cmd == "apply")
+		if err != nil || !ready {
+			return err
+		}
 		st, err := c.LoadState()
 		if err != nil {
 			return err

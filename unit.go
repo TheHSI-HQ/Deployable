@@ -2,12 +2,23 @@ package main
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 )
 
-func unitName(svc string) string { return "deployable-" + svc + ".service" }
+func unitName(svc string) string  { return "deployable-" + svc + ".service" }
+func timerName(svc string) string { return "deployable-" + svc + ".timer" }
+
+// mainUnit is the unit that represents a service: its timer if it has one.
+// Depending on a job's .service instead would start the job.
+func mainUnit(svc string, timer bool) string {
+	if timer {
+		return timerName(svc)
+	}
+	return unitName(svc)
+}
 
 func (c *Ctx) currentLink(svc string) string { return filepath.Join(c.OptDir, svc, "current") }
 func (c *Ctx) releaseDir(svc, id string) string {
@@ -45,12 +56,16 @@ func (c *Ctx) RenderUnit(s Service, depUnits []string) string {
 
 	b.WriteString("\n[Service]\n")
 	// Defaults, overridable through [service.systemd].
+	serviceType, restart := "simple", "on-failure"
+	if len(s.Timer) > 0 {
+		serviceType, restart = "oneshot", "no"
+	}
 	type kv struct{ k, v string }
 	defaults := []kv{
-		{"Type", "simple"},
+		{"Type", serviceType},
 		{"WorkingDirectory", cur},
 		{"ExecStart", execStart},
-		{"Restart", "on-failure"},
+		{"Restart", restart},
 		{"RestartSec", "2"},
 		{"StateDirectory", s.Name},
 		{"NoNewPrivileges", "yes"},
@@ -94,6 +109,42 @@ func (c *Ctx) RenderUnit(s Service, depUnits []string) string {
 		fmt.Fprintf(&b, "%s=%s\n", k, s.Systemd[k])
 	}
 
-	b.WriteString("\n[Install]\nWantedBy=multi-user.target\n")
+	if len(s.Timer) == 0 { // a job is started by its timer, not at boot
+		b.WriteString("\n[Install]\nWantedBy=multi-user.target\n")
+	}
+	return b.String()
+}
+
+// checkCalendar rejects a bad OnCalendar before anything changes: systemd
+// only logs and ignores it. Skipped where systemd-analyze is not available.
+func checkCalendar(s Service) error {
+	v := s.Timer["OnCalendar"]
+	tool, err := exec.LookPath("systemd-analyze")
+	if v == "" || err != nil {
+		return nil
+	}
+	if out, err := exec.Command(tool, "calendar", v).CombinedOutput(); err != nil {
+		return fmt.Errorf("service %s: timer: bad OnCalendar %q: %s", s.Name, v, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RenderTimer produces the .timer unit of a scheduled service ("" if none).
+func RenderTimer(s Service) string {
+	if s.IsFilesOnly() || len(s.Timer) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# Managed by deployable. Do not edit; changes are overwritten on apply.\n")
+	fmt.Fprintf(&b, "[Unit]\nDescription=%s timer (deployable)\n\n[Timer]\n", s.Name)
+	keys := make([]string, 0, len(s.Timer))
+	for k := range s.Timer {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%s\n", k, s.Timer[k])
+	}
+	b.WriteString("\n[Install]\nWantedBy=timers.target\n")
 	return b.String()
 }

@@ -63,6 +63,25 @@ Flags for testing / odd layouts: `--opt-dir`, `--state-dir`, `--unit-dir`, `--no
 - `env` for plain values, `env_file` for secrets (must exist; keep it out of git, mode 0600).
 - `packages = [...]` installed first via apt, dnf/yum, or apk.
 
+## Partial clones and scheduled jobs
+
+```toml
+[[setup_deploykey]]                       # SSH key for private repos (see SPEC.md)
+
+[[service]]
+name  = "router"
+repo  = "git@github.com:you/mono.git"
+paths = ["router", "lib"]                 # only these directories, plus root files
+exec  = "./router/run.sh"
+
+[[service]]
+name = "cleanup"
+repo = "https://github.com/you/tools.git"
+exec = "./cleanup.sh"
+[service.timer]                           # run on a schedule instead of continuously
+OnCalendar = "daily"
+```
+
 ## Conditional steps, tasks, vars and templates
 
 `build`, `pre_start` and task `run` lists accept plain strings **or** tables with conditions, so "if this check fails, run that" needs no shell gymnastics:
@@ -108,7 +127,7 @@ Replacing a repo is just editing the spec: change `repo`/`ref` (same `name` keep
 - GC only deletes directories named `<service>.<10 hex>` that contain deployable's marker file.
 - `--prune` never deletes `/var/lib/<name>` data.
 - A lock file prevents concurrent runs. Linux only.
-- Private repos: deployable just calls `git`, so configure root's deploy key / credential helper.
+- Private repos: add `[[setup_deploykey]]` and `apply` creates an SSH key, shows the public half and waits for you to authorize it. Or configure root's own key / credential helper.
 
 ## Not included (deliberately)
 

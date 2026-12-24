@@ -25,6 +25,7 @@ type Spec struct {
 	Services  []Service          `toml:"service"`
 	Tasks     []Task             `toml:"task"`
 	Files     []File             `toml:"file"`
+	Keys      []DeployKey        `toml:"setup_deploykey"`
 }
 
 // File is a managed file outside the release directories (e.g. an nginx
@@ -94,6 +95,8 @@ type Service struct {
 	Repo       string `toml:"repo"`
 	Ref        string `toml:"ref"`
 	Submodules bool   `toml:"submodules"`
+	// Paths limits the checkout to these directories (git sparse checkout).
+	Paths []string `toml:"paths"`
 
 	Artifact        string `toml:"artifact"`
 	SHA256          string `toml:"sha256"`
@@ -109,6 +112,7 @@ type Service struct {
 	EnvFile string            `toml:"env_file"`
 	After   []string          `toml:"after"`
 	Systemd map[string]string `toml:"systemd"` // extra keys for the [Service] section
+	Timer   map[string]string `toml:"timer"`   // [Timer] keys; makes this a scheduled oneshot job
 
 	HealthURL     string `toml:"health_url"`
 	HealthTimeout string `toml:"health_timeout"` // default 30s
@@ -157,6 +161,12 @@ func (sp *Spec) Validate() error {
 				return fmt.Errorf("service %s: bad health_timeout: %v", s.Name, err)
 			}
 		}
+		if err := s.normalizePaths(); err != nil {
+			return err
+		}
+		if err := s.validateTimer(); err != nil {
+			return err
+		}
 		if s.HealthURL != "" && s.IsFilesOnly() {
 			return fmt.Errorf("service %s: health_url needs exec", s.Name)
 		}
@@ -191,8 +201,60 @@ func (sp *Spec) Validate() error {
 	if _, err := sp.OrderedNodes(); err != nil {
 		return err
 	}
+	if err := sp.validateKeys(); err != nil {
+		return err
+	}
 	return sp.validateFiles(seen, all)
 }
+
+// normalizePaths cleans, sorts and de-duplicates paths. "/router" and
+// "router/" both mean the router directory at the repo root.
+func (s *Service) normalizePaths() error {
+	if len(s.Paths) == 0 {
+		return nil
+	}
+	if s.Repo == "" {
+		return fmt.Errorf("service %s: paths needs a repo (it does not apply to artifacts)", s.Name)
+	}
+	set := map[string]bool{}
+	for _, p := range s.Paths {
+		c := filepath.Clean(strings.Trim(p, "/"))
+		if c == "." || c == ".." || strings.HasPrefix(c, "../") || strings.HasPrefix(c, "-") ||
+			c == ".git" || strings.HasPrefix(c, ".git/") || strings.ContainsAny(c, "*?[]!\\\n") {
+			return fmt.Errorf("service %s: paths: %q must be a directory inside the repo (no wildcards)", s.Name, p)
+		}
+		set[c] = true
+	}
+	s.Paths = sortedKeys(set)
+	return nil
+}
+
+func (s *Service) validateTimer() error {
+	if len(s.Timer) == 0 {
+		return nil
+	}
+	if s.IsFilesOnly() {
+		return fmt.Errorf("service %s: timer needs exec", s.Name)
+	}
+	if s.HealthURL != "" || s.HealthTimeout != "" {
+		return fmt.Errorf("service %s: health_url / health_timeout do not apply to a timer job", s.Name)
+	}
+	trigger := false
+	for k, v := range s.Timer {
+		if !timerKeyRe.MatchString(k) || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("service %s: timer: bad key or value for %q", s.Name, k)
+		}
+		if strings.HasPrefix(k, "On") && v != "" {
+			trigger = true
+		}
+	}
+	if !trigger {
+		return fmt.Errorf("service %s: timer needs a trigger such as OnCalendar or OnUnitActiveSec", s.Name)
+	}
+	return nil
+}
+
+var timerKeyRe = regexp.MustCompile(`^[A-Za-z]+$`)
 
 func (sp *Spec) validateFiles(services, all map[string]bool) error {
 	paths := map[string]bool{}

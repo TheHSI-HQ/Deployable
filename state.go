@@ -13,10 +13,12 @@ import (
 // Deployment is one entry in a service's history. The last entry is live.
 // The rendered unit is stored so rollback can restore the exact old unit.
 type Deployment struct {
-	ID   string    `json:"id"`
-	Rev  string    `json:"rev"`
-	Unit string    `json:"unit,omitempty"`
-	At   time.Time `json:"at"`
+	ID   string `json:"id"`
+	Rev  string `json:"rev"`
+	Unit string `json:"unit,omitempty"`
+	// Timer is the .timer unit of a scheduled job.
+	Timer string    `json:"timer,omitempty"`
+	At    time.Time `json:"at"`
 
 	// Health settings are stored so rollback works without the spec.
 	HealthURL     string `json:"health_url,omitempty"`

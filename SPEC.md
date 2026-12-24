@@ -92,6 +92,7 @@ Package names are distro-specific (`build-essential` on Debian/Ubuntu does not e
 | `repo` | string | one of `repo` / `artifact` | |
 | `ref` | string | no | `HEAD` |
 | `submodules` | bool | no | `false` |
+| `paths` | array of strings | no | whole repo |
 | `artifact` | string (URL) | one of `repo` / `artifact` | |
 | `sha256` | string | with `artifact` | |
 | `strip_components` | integer | no | `0` |
@@ -105,6 +106,7 @@ Package names are distro-specific (`build-essential` on Debian/Ubuntu does not e
 | `health_url` | string (URL) | no | none |
 | `health_timeout` | string (duration) | no | `30s` |
 | `[service.systemd]` | table | no | none |
+| `[service.timer]` | table | no | none (long-running) |
 
 ### 4.1 Identity
 
@@ -129,6 +131,7 @@ Exactly one of `repo` or `artifact` must be set.
 
 - **`repo`**: any URL git can clone (https, ssh, a local path). Private repos work if root's git credentials (deploy key, credential helper) are configured; deployable simply calls `git`.
 - **`ref`**: a branch, a tag (annotated tags are resolved to their commit) or a full 40-character commit sha. Short shas are not supported. Default `HEAD` (the remote's default branch).
+- **`paths`**: directories to check out, e.g. `["router", "lib"]` (a leading or trailing `/` is ignored; no wildcards). Uses git sparse checkout (git 2.25+) and, if the server supports it, downloads only the file contents it needs. **Files at the repo root are always included** (`go.mod`, `package.json`, ...). The layout is unchanged (`router/` stays `current/router/`), so `build` and `exec` use those prefixes. A listed directory that does not exist fails the deploy. With `submodules`, only submodules under `paths` are fetched. Changing `paths` produces a new release.
 - **`submodules`**: if `true`, runs `git submodule update --init --recursive --depth 1` after checkout.
 
 The ref is resolved to an immutable commit with `git ls-remote` at plan/apply time, then fetched with `--depth 1`. A moving ref such as `main` therefore produces a new release whenever the branch moves. Use a tag or a full sha for reproducible deploys.
@@ -227,6 +230,26 @@ MemoryMax   = "1G"
 
 Limitation: each key can appear once, so repeatable directives (several `ExecStartPre=` lines) cannot be expressed. Values are written verbatim and are not validated by deployable.
 
+#### `[service.timer]`
+
+Runs the service as a scheduled job instead of a long-running process. The keys are written verbatim into the `[Timer]` section of `deployable-<name>.timer`; at least one `On...` trigger is required.
+
+```toml
+[[service]]
+name = "backup"
+repo = "https://github.com/you/backup.git"
+exec = "./backup.sh"
+[service.timer]
+OnCalendar = "*-*-* 03:00:00"
+Persistent = "true"            # run after boot if a run was missed
+```
+
+- The service unit becomes `Type=oneshot` with `Restart=no` and no `[Install]` section (override through `[service.systemd]`). Only the timer is enabled and started: **deploying does not run the job**.
+- A bad `OnCalendar` fails at plan time (when `systemd-analyze` is available).
+- `health_url` and `health_timeout` are not allowed. A deploy succeeds once the timer is active, so a job that fails when it runs is **not** rolled back; check `journalctl -u deployable-<name>`.
+- Services that list a job in `after` depend on its timer, so they never start the job.
+- `status` shows the state of the timer.
+
 ### 4.5 Health checks
 
 After the unit is restarted, deployable waits until the new release is healthy. If it never is, the previous release and unit are restored automatically and the apply fails.
@@ -242,6 +265,41 @@ HTTP(S) URL polled after the unit is stable. Requires `exec`.
 #### `health_timeout`
 
 A Go duration (`"10s"`, `"2m"`). Total time allowed for the service to become healthy, including the settle time. Default `30s`. An unparseable value is a validation error. On failure, the last 25 journal lines of the unit are printed.
+
+## `[[setup_deploykey]]`: SSH keys for private repos
+
+```toml
+[[setup_deploykey]]            # one key for every ssh repo in the spec
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | `"default"` | Unique name of the key |
+| `services` | every ssh repo not listed elsewhere | Services that use this key |
+| `path` | `<state-dir>/keys/<name>` | Private key file (absolute). An existing key is used as is |
+
+`apply` handles this before planning. It applies only to ssh repos (`ssh://...` or `user@host:path`); with none, nothing happens.
+
+1. If the key file exists, it is used without asking.
+2. Otherwise an ed25519 key without passphrase is created and the public key is printed. Add it to your git host, then press Enter. deployable checks access to each repo and continues, or asks again (`q` aborts).
+3. Without a terminal (or with `--no-input`) the run stops after printing the key. A new key stays marked (`<key>.unconfirmed`) until it works, so the next run shows it again, or continues if you have added it in the meantime.
+
+`plan` never creates keys; while one is missing it only says so.
+
+GitHub accepts a given deploy key on **one repository only**. For several private repos use one entry each:
+
+```toml
+[[setup_deploykey]]
+name = "api"
+services = ["api"]
+
+[[setup_deploykey]]
+name = "web"
+services = ["web"]
+```
+
+- Git runs `ssh` with that key only, `BatchMode=yes` (no password prompts, so an existing key needs no passphrase) and `StrictHostKeyChecking=accept-new`: an unknown host is trusted on first contact, a changed host key is refused.
+- The key is used for fetching services (including submodules). It is not used by `build` steps or tasks, or to read a spec given with `-f <git url>`.
 
 ## 5. `[[file]]` reference: managed files
 

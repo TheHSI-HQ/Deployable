@@ -72,13 +72,15 @@ func (c *Ctx) BuildPlan(sp *Spec, st *State) (*Plan, error) {
 		return nil, err
 	}
 	hasUnit := map[string]bool{}
+	isJob := map[string]bool{}
 	known := map[string]bool{}
 	for _, s := range ordered {
+		isJob[s.Name] = len(s.Timer) > 0
 		hasUnit[s.Name] = !s.IsFilesOnly()
 		known[s.Name] = true
 	}
 	for _, s := range ordered {
-		rev, err := ResolveRev(s)
+		rev, err := ResolveRev(s, c.gitEnv(s.Name)...)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
 		}
@@ -87,15 +89,19 @@ func (c *Ctx) BuildPlan(sp *Spec, st *State) (*Plan, error) {
 		var deps []string
 		for _, d := range s.After {
 			if hasUnit[d] {
-				deps = append(deps, unitName(d))
+				deps = append(deps, mainUnit(d, isJob[d]))
 			}
 		}
 		unit := c.RenderUnit(s, deps)
+		if err := checkCalendar(s); err != nil {
+			return nil, err
+		}
+		timer := RenderTimer(s)
 		var live *Deployment
 		if ss := st.Services[s.Name]; ss != nil {
 			live = ss.Live()
 		}
-		pl := svcPlan{Svc: s, Rev: rev, ID: id, Unit: unit, Live: live}
+		pl := svcPlan{Svc: s, Rev: rev, ID: id, Unit: unit, Timer: timer, Live: live}
 
 		if !c.releaseComplete(s.Name, id) {
 			pl.Changes = append(pl.Changes, fmt.Sprintf("+ build release %s (%s)", id, short(rev)))
@@ -117,7 +123,11 @@ func (c *Ctx) BuildPlan(sp *Spec, st *State) (*Plan, error) {
 		if unitChanged && live != nil {
 			pl.Changes = append(pl.Changes, "~ update systemd unit")
 		}
-		if unit != "" && live != nil && !releaseChanged && !unitChanged && linkOK && !c.Init.IsActive(unitName(s.Name)) {
+		if live != nil && live.Timer != timer {
+			pl.Changes = append(pl.Changes, "~ update systemd timer")
+		}
+		if unit != "" && live != nil && !releaseChanged && !unitChanged && live.Timer == timer && linkOK &&
+			!c.Init.IsActive(mainUnit(s.Name, timer != "")) {
 			pl.Changes = append(pl.Changes, "~ restart (unit not active)")
 		}
 		p.Services = append(p.Services, pl)

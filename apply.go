@@ -17,6 +17,7 @@ type svcPlan struct {
 	Svc     Service
 	Rev, ID string
 	Unit    string
+	Timer   string
 	Live    *Deployment
 	Changes []string
 }
@@ -37,7 +38,7 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 			return fmt.Errorf("pre_start failed (old release still running): %w", err)
 		}
 	}
-	target := &Deployment{ID: p.ID, Rev: p.Rev, Unit: p.Unit, At: time.Now().UTC(),
+	target := &Deployment{ID: p.ID, Rev: p.Rev, Unit: p.Unit, Timer: p.Timer, At: time.Now().UTC(),
 		HealthURL: s.HealthURL, HealthTimeout: s.HealthTimeout}
 	logf("  %s: activating release %s", s.Name, p.ID)
 	if err := c.activate(s.Name, target, p.Live); err != nil {
@@ -50,7 +51,7 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 		ss = &SvcState{}
 		st.Services[s.Name] = ss
 	}
-	if p.Live != nil && p.Live.ID == target.ID && p.Live.Unit == target.Unit {
+	if p.Live != nil && p.Live.ID == target.ID && p.Live.Unit == target.Unit && p.Live.Timer == target.Timer {
 		ss.History[len(ss.History)-1] = *target
 	} else {
 		ss.History = append(ss.History, *target)
@@ -67,12 +68,25 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 // previously installed unit must be removed.
 func (c *Ctx) activate(svc string, t, prev *Deployment) error {
 	u := unitName(svc)
+	switch {
+	case t.Timer != "" && prev != nil && prev.Timer == "" && prev.Unit != "":
+		// long-running service -> job: stop it while its unit still has [Install]
+		_ = c.Init.Stop(u)
+		_ = c.Init.Disable(u)
+	case t.Timer == "" && prev != nil && prev.Timer != "":
+		c.removeTimer(svc)
+	}
 	if t.Unit != "" {
 		if err := writeFileAtomic(filepath.Join(c.UnitDir, u), []byte(t.Unit), 0o644); err != nil {
 			return err
 		}
 	} else if prev != nil && prev.Unit != "" {
 		c.removeUnit(svc)
+	}
+	if t.Timer != "" {
+		if err := writeFileAtomic(filepath.Join(c.UnitDir, timerName(svc)), []byte(t.Timer), 0o644); err != nil {
+			return err
+		}
 	}
 	if err := c.flipLink(svc, t.ID); err != nil {
 		return err
@@ -83,11 +97,22 @@ func (c *Ctx) activate(svc string, t, prev *Deployment) error {
 	if err := c.Init.DaemonReload(); err != nil {
 		return err
 	}
+	if t.Timer != "" {
+		// Only the timer is enabled and (re)started; deploying does not run the job.
+		u = timerName(svc)
+	}
 	if err := c.Init.Enable(u); err != nil {
 		return err
 	}
 	if err := c.Init.Restart(u); err != nil {
 		return err
+	}
+	if t.Timer != "" {
+		if !c.Init.IsActive(u) {
+			c.Init.Diagnose(u)
+			return fmt.Errorf("%s is not active (check the [service.timer] values)", u)
+		}
+		return nil
 	}
 	return c.waitHealthy(u, t)
 }
@@ -160,7 +185,20 @@ func (c *Ctx) flipLink(svc, id string) error {
 	return os.Rename(tmp, c.currentLink(svc)) // atomic replace
 }
 
+func (c *Ctx) removeTimer(svc string) {
+	u := timerName(svc)
+	path := filepath.Join(c.UnitDir, u)
+	if !pathExists(path) {
+		return
+	}
+	_ = c.Init.Stop(u)
+	_ = c.Init.Disable(u)
+	os.Remove(path)
+	_ = c.Init.DaemonReload()
+}
+
 func (c *Ctx) removeUnit(svc string) {
+	c.removeTimer(svc)
 	u := unitName(svc)
 	path := filepath.Join(c.UnitDir, u)
 	if !pathExists(path) {
@@ -255,7 +293,7 @@ func (c *Ctx) Status(st *State) {
 		state := "files-only"
 		if l.Unit != "" {
 			state = "inactive"
-			if c.Init.IsActive(unitName(n)) {
+			if c.Init.IsActive(mainUnit(n, l.Timer != "")) {
 				state = "active"
 			}
 		}

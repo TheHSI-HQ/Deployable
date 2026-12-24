@@ -319,4 +319,40 @@ if command -v dpkg-query >/dev/null; then
   ob plan -f "$T/pk.toml" --upgrade-packages | grep >/dev/null "upgrade dpkg" || fail "upgrade should be planned with the flag"
 fi
 
+echo "--- paths: only the listed directories are checked out"
+mkrepo mono; mkdir "$T/mono/router" "$T/mono/app"; echo r > "$T/mono/router/f"; echo a > "$T/mono/app/f"
+git -C "$T/mono" add -A; git -C "$T/mono" commit -qm init
+printf '[[service]]\nname = "mono"\nrepo = "%s"\nref = "main"\npaths = ["/router"]\n' "$T/mono" > "$T/mono.toml"
+ob apply -f "$T/mono.toml" >/dev/null
+[ -e "$T/opt/mono/current/router/f" ] || fail "listed path missing"
+[ ! -e "$T/opt/mono/current/app" ] || fail "unlisted path was checked out"
+
+echo "--- timer: job gets a .timer; only the timer is enabled and started"
+job() { printf '[[service]]\nname = "job"\nrepo = "%s"\nref = "main"\nexec = "/bin/true"\n' "$T/mono"; }
+{ job; printf '[service.timer]\nOnCalendar = "daily"\n'; } > "$T/job.toml"
+: > "$FAKE/calls.log"
+ob apply -f "$T/job.toml" >/dev/null
+grep -q "OnCalendar=daily" "$T/units/deployable-job.timer" || fail "timer unit"
+grep -q "Type=oneshot" "$T/units/deployable-job.service" || fail "oneshot"
+grep -q "restart deployable-job.timer" "$FAKE/calls.log" || fail "timer not started"
+grep -q "restart deployable-job.service" "$FAKE/calls.log" && fail "deploy must not run the job"
+ob apply -f "$T/job.toml" | grep >/dev/null "Nothing to do" || fail "timer apply should be idempotent"
+job > "$T/svc.toml"; ob apply -f "$T/svc.toml" >/dev/null
+[ ! -e "$T/units/deployable-job.timer" ] || fail "timer should be removed"
+grep -q "Type=simple" "$T/units/deployable-job.service" || fail "back to a long-running service"
+ob rollback job >/dev/null
+[ -e "$T/units/deployable-job.timer" ] || fail "rollback should restore the timer"
+printf '[settings]\n' > "$T/none.toml"; ob apply -f "$T/none.toml" --prune >/dev/null
+[ ! -e "$T/units/deployable-job.timer" ] || fail "prune should remove the timer"
+
+echo "--- deploy key: generated, public key shown, kept across runs"
+printf '[[setup_deploykey]]\n[[service]]\nname = "priv"\nrepo = "ssh://git@127.0.0.1:1/x.git"\n' > "$T/key.toml"
+ob plan -f "$T/key.toml" | grep >/dev/null "deploy key default: + create" || fail "plan should announce the key"
+[ ! -e "$T/state/keys" ] || fail "plan must not create a key"
+if ob apply -f "$T/key.toml" </dev/null >"$T/key.out" 2>&1; then fail "unauthorized key must fail"; fi
+grep -q "^ssh-ed25519 " "$T/key.out" || fail "public key not shown"
+SUM=$(sha256sum "$T/state/keys/default")
+if ob apply -f "$T/key.toml" </dev/null >"$T/key2.out" 2>&1; then fail "still unauthorized"; fi
+[ "$SUM" = "$(sha256sum "$T/state/keys/default")" ] || fail "existing key must not be replaced"
+
 echo "ALL E2E CHECKS PASSED"

@@ -19,7 +19,7 @@ import (
 
 // ResolveRev pins the source to an immutable identity: a commit sha for
 // git sources, the declared sha256 for artifacts.
-func ResolveRev(s Service) (string, error) {
+func ResolveRev(s Service, gitEnv ...string) (string, error) {
 	if s.Artifact != "" {
 		return s.SHA256, nil
 	}
@@ -32,7 +32,7 @@ func ResolveRev(s Service) (string, error) {
 	} else {
 		args = []string{"ls-remote", s.Repo, "refs/heads/" + s.Ref, "refs/tags/" + s.Ref, "refs/tags/" + s.Ref + "^{}"}
 	}
-	out, err := output("git", args...)
+	out, err := gitOutput(gitEnv, args...)
 	if err != nil {
 		return "", fmt.Errorf("git ls-remote %s: %w", s.Repo, err)
 	}
@@ -64,6 +64,9 @@ func ResolveRev(s Service) (string, error) {
 func ReleaseID(s Service, rev string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%v\x00%d\x00", rev, s.Repo, s.Artifact, s.Submodules, s.StripComponents)
+	if len(s.Paths) > 0 { // only when set, so existing release ids stay the same
+		fmt.Fprintf(h, "paths=%s\x00", strings.Join(s.Paths, "\x00"))
+	}
 	for _, b := range s.Build.hashLines() {
 		fmt.Fprintf(h, "%s\n", b)
 	}
@@ -117,7 +120,7 @@ func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
 	if s.Artifact != "" {
 		err = fetchArtifact(s, dir)
 	} else {
-		err = fetchGit(s, rev, dir)
+		err = fetchGit(s, rev, dir, c.gitEnv(s.Name))
 	}
 	if err != nil {
 		os.RemoveAll(dir)
@@ -131,20 +134,38 @@ func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
 	return os.WriteFile(filepath.Join(dir, markerFile), []byte("complete\n"), 0o644)
 }
 
-func fetchGit(s Service, rev, dir string) error {
-	steps := [][]string{
-		{"init", "-q"},
-		{"remote", "add", "origin", s.Repo},
-		{"fetch", "-q", "--depth", "1", "origin", rev},
-		{"-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"},
+func fetchGit(s Service, rev, dir string, gitEnv []string) error {
+	var env []string // nil: inherit ours
+	if len(gitEnv) > 0 {
+		env = append(os.Environ(), gitEnv...)
 	}
+	git := func(args ...string) error { return run(s.Name, dir, env, "git", args...) }
+	steps := [][]string{{"init", "-q"}, {"remote", "add", "origin", s.Repo}}
+	fetch := []string{"fetch", "-q", "--depth", "1"}
+	if len(s.Paths) > 0 {
+		// Cone mode: the listed directories plus the files at the repo root.
+		// blob:none downloads file contents only for what gets checked out.
+		steps = append(steps, append([]string{"sparse-checkout", "set", "--cone", "--"}, s.Paths...))
+		fetch = append(fetch, "--filter=blob:none")
+	}
+	steps = append(steps, append(fetch, "origin", rev),
+		[]string{"-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"})
 	for _, a := range steps {
-		if err := run(s.Name, dir, nil, "git", a...); err != nil {
+		if err := git(a...); err != nil {
 			return err
 		}
 	}
+	for _, p := range s.Paths { // a typo must not yield a silently empty release
+		if fi, err := os.Stat(filepath.Join(dir, p)); err != nil || !fi.IsDir() {
+			return fmt.Errorf("paths: %q is not a directory in %s at %s", p, s.Repo, short(rev))
+		}
+	}
 	if s.Submodules {
-		return run(s.Name, dir, nil, "git", "submodule", "update", "--init", "--recursive", "--depth", "1")
+		args := []string{"submodule", "update", "--init", "--recursive", "--depth", "1"}
+		if len(s.Paths) > 0 {
+			args = append(append(args, "--"), s.Paths...)
+		}
+		return git(args...)
 	}
 	return nil
 }
