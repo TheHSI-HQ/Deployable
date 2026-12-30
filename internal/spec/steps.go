@@ -1,13 +1,8 @@
-package main
+package spec
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -174,7 +169,7 @@ func (s Step) canonical() string {
 }
 
 // label is how a step is described in plan output and logs.
-func (s Step) label() string {
+func (s Step) Label() string {
 	switch {
 	case s.Name != "":
 		return s.Name
@@ -184,153 +179,10 @@ func (s Step) label() string {
 	return s.Run
 }
 
-func (ss Steps) hashLines() []string {
+func (ss Steps) HashLines() []string {
 	out := make([]string, len(ss))
 	for i, s := range ss {
 		out[i] = s.canonical()
 	}
 	return out
-}
-
-// oneLine shortens a multi-line command to its first line for log output.
-func oneLine(cmd string) string {
-	cmd = strings.TrimSpace(cmd)
-	if i := strings.IndexByte(cmd, '\n'); i >= 0 {
-		return cmd[:i] + " ..."
-	}
-	return cmd
-}
-
-func shellOr(s string) string {
-	if s == "" {
-		return "sh"
-	}
-	return s
-}
-
-// check runs a guard command and reports whether it exited 0. Output is
-// hidden unless DEPLOYABLE_DEBUG is set, because guards are expected to fail
-// (that is how they say "not yet") and their errors are just noise.
-func check(shell, prefix, dir string, env []string, line string) (bool, error) {
-	cmd := exec.Command(shellOr(shell), "-ec", line)
-	cmd.Dir = dir
-	cmd.Env = env
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
-	err := cmd.Run()
-	if os.Getenv("DEPLOYABLE_DEBUG") != "" && buf.Len() > 0 {
-		w := &prefixWriter{prefix: fmt.Sprintf("    %s | ", prefix)}
-		w.Write(buf.Bytes())
-		w.Flush()
-	}
-	if err == nil {
-		return true, nil
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return false, nil
-	}
-	return false, fmt.Errorf("cannot run guard %q: %w", line, err)
-}
-
-// guardVerdict evaluates when/unless and says whether to run, plus why not.
-func guardVerdict(shell, prefix, dir string, env []string, when, unless string) (run bool, why string, err error) {
-	if when != "" {
-		ok, err := check(shell, prefix, dir, env, when)
-		if err != nil {
-			return false, "", err
-		}
-		if !ok {
-			return false, fmt.Sprintf("when: %s (not met)", oneLine(when)), nil
-		}
-	}
-	if unless != "" {
-		ok, err := check(shell, prefix, dir, env, unless)
-		if err != nil {
-			return false, "", err
-		}
-		if ok {
-			return false, fmt.Sprintf("unless: %s (already satisfied)", oneLine(unless)), nil
-		}
-	}
-	return true, "", nil
-}
-
-// runSteps executes steps in order in dir. defShell is the default shell
-// (a task's own `shell`); a step's own shell wins.
-func runSteps(prefix, dir string, env []string, steps Steps, defShell string) error {
-	for _, st := range steps {
-		shell := st.Shell
-		if shell == "" {
-			shell = defShell
-		}
-		run, why, err := guardVerdict(shell, prefix, dir, env, st.When, st.Unless)
-		if err != nil {
-			return err
-		}
-		if !run {
-			logf("    %s - skipped %q, %s", prefix, st.label(), why)
-			continue
-		}
-		if st.Name != "" {
-			logf("    %s -- %s", prefix, st.Name)
-		}
-		if st.Replace != "" {
-			if err := replaceInFiles(prefix, dir, st); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := runShellAs(shell, prefix, dir, env, st.Run); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// replaceInFiles is a verified `sed s/a/b/g`: unlike sed it fails loudly when
-// a file is missing or does not contain the text, so a silent no-op (upstream
-// moved the path) cannot slip through.
-func replaceInFiles(prefix, dir string, st Step) error {
-	var files []string
-	for _, pat := range st.In {
-		m, _ := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pat)))
-		sort.Strings(m)
-		if len(m) == 0 {
-			if st.Optional {
-				logf("    %s ~ %s: no file, skipped (optional)", prefix, pat)
-				continue
-			}
-			return fmt.Errorf("replace %q: no file matches %q", st.Replace, pat)
-		}
-		files = append(files, m...)
-	}
-	for _, f := range files {
-		rel, _ := filepath.Rel(dir, f)
-		fi, err := os.Lstat(f)
-		if err != nil {
-			return err
-		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("replace: %s is not a regular file", rel)
-		}
-		b, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
-		n := bytes.Count(b, []byte(st.Replace))
-		if n == 0 {
-			if st.Optional {
-				logf("    %s ~ %s: text not found, skipped (optional)", prefix, rel)
-				continue
-			}
-			return fmt.Errorf("replace: %q not found in %s (did upstream change it?)", st.Replace, rel)
-		}
-		out := bytes.ReplaceAll(b, []byte(st.Replace), []byte(st.With))
-		if err := os.WriteFile(f, out, fi.Mode().Perm()); err != nil {
-			return err
-		}
-		logf("    %s ~ %s: replaced %d occurrence(s) of %q", prefix, rel, n, st.Replace)
-	}
-	return nil
 }

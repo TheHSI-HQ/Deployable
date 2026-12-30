@@ -12,6 +12,7 @@ Every key of `deployable.toml`, what it does, and what happens when you change i
 5b. [Steps: conditional commands](#5b-steps-conditional-commands)
 5c. [`[[task]]`: host preparation that converges](#5c-task-host-preparation-that-converges)
 5d. [`[vars]` and `[template]`: writing things once](#5d-vars-and-template-writing-things-once)
+5e. [`[auto_update]`: applying on push](#5e-auto_update-applying-on-push)
 6. [The generated unit](#6-the-generated-unit)
 7. [Environment of build and hook commands](#7-environment-of-build-and-hook-commands)
 8. [What triggers what](#8-what-triggers-what)
@@ -539,6 +540,57 @@ exec    = "./.venv/bin/gunicorn app:app"
 
 The merge happens before validation and before the release id is computed, so a service built from a template is identical to one written out in full.
 
+## 5e. `[auto_update]`: applying on push
+
+*table, optional. Without it deployable only runs when you run it.*
+
+`apply` installs a systemd timer that checks a git repo and applies the spec file found there, either when a branch moves or when a newer tag appears.
+
+```toml
+[[setup_deploykey]]                 # for private repos
+
+[auto_update]
+on       = "branch"                 # "branch" or "tag"
+repo     = "git@github.com:you/app.git"
+branch   = "deploy"                 # on = "branch" only
+file     = "deployable.toml"        # spec inside the repo
+interval = "5m"
+
+[[service]]
+name = "app"
+repo = "git@github.com:you/app.git" # same repo, no ref: follows the trigger
+exec = "./run.sh"
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `on` | string | required | `"branch"`: apply when the branch has a new commit. `"tag"`: apply when a higher matching tag appears. |
+| `repo` | string | required | Git repo to watch and to read the spec from. |
+| `branch` | string | required for `on = "branch"` | Branch to watch. |
+| `tags` | string | `"v*"` | `on = "tag"` only: glob for tag names. |
+| `file` | string | `"deployable.toml"` | Path of the spec in the repo, read at the commit that triggered. |
+| `interval` | duration | `"5m"` | Time between checks, at least `1m`. |
+| `key` | string | see below | Name of the `[[setup_deploykey]]` entry to use. |
+| `prune` | boolean | `false` | Apply with `--prune`. |
+
+**What gets deployed.** A service whose `repo` is the watched repo and that sets no `ref` (or `"HEAD"`) is pinned to the triggering commit, so a tag deploys the tagged code. This also holds for a manual `plan` or `apply`, which look up the branch head or newest tag first. Services with their own `ref` or another repo behave as usual; they are re-resolved only when an update triggers.
+
+**Branches.** Any new commit triggers, not only one that changes `file`. Applying is idempotent, so a commit that changes nothing deployable does nothing.
+
+**Tags.** git does not record when a tag was pushed, so the newest tag is the highest version (`v1.9.0` < `v1.10.0-rc1` < `v1.10.0`). Deleting the newest tag does not downgrade. The default pattern `v*` includes pre-releases.
+
+**Deploy key.** For an ssh repo the check uses the entry named by `key`, else the entry of a service on the same repo, else the entry without `services`.
+
+**Failures.** A failed update is handled like a failed `apply`. The same commit is tried three times in total, then skipped until the branch moves or a new tag appears. A network error while checking does not count.
+
+**Turning it off.** Remove the table and apply (a pushed spec without it does the same), or run `deployable auto-update disable` on the server. The next apply of a spec that has the table turns it on again. After `rollback`, the rolled-back commit is not redeployed by the timer; the next commit or tag is.
+
+**Unattended runs.** Runs never prompt and get systemd's environment, not your shell's. Packages are not upgraded. The timer calls the `deployable` binary at the path it had during `apply`.
+
+**Security.** Whoever can push to that branch, or create a matching tag, can run commands as root on the server. Protect the branch and tags.
+
+Check it with `deployable status` and `journalctl -u deployable_auto-update.service`; `deployable auto-update run` checks immediately.
+
 ## 6. The generated unit
 
 For a service with `exec`, deployable writes `/etc/systemd/system/deployable-<name>.service`, then runs `daemon-reload`, `enable` and `restart`. The unit is rendered deterministically, so identical specs give identical files.
@@ -639,6 +691,8 @@ deployable apply    [-f spec] [--prune] [--upgrade-packages]
 deployable status
 deployable rollback <service>
 deployable gc       [--keep N]
+deployable auto-update run
+deployable auto-update disable
 deployable version
 ```
 
@@ -649,6 +703,8 @@ deployable version
 | `status` | Live release, git revision and active/inactive state per service; managed files with their drift state. |
 | `rollback <service>` | Restore the previous release and its exact unit. |
 | `gc [--keep N]` | Delete old release directories not needed for rollback. |
+| `auto-update run` | One check of the `[auto_update]` repo, applying if it moved. Needs root. |
+| `auto-update disable` | Stop the timer and forget the configuration. Needs root. |
 | `version` | Print the version. |
 
 Flags accepted by all commands, mostly for testing or unusual layouts:
@@ -666,6 +722,8 @@ Flags accepted by all commands, mostly for testing or unusual layouts:
 | Path | Purpose |
 |---|---|
 | `/var/lib/deployable/state.json` | Deployment history per service (used by `rollback` and `gc`), the content hash of every managed file it wrote, and what each task last ran. Back it up if you rely on rollback. |
+| `/var/lib/deployable/auto-update.json` | Present while auto-update is on: its settings, the last applied commit and failures. |
+| `/etc/systemd/system/deployable_auto-update.{service,timer}` | The auto-update units. |
 | `/var/lib/deployable/lock` | Lock file that prevents two runs from overlapping. |
 | `/opt/<name>.<id>/.deployable` | Marker file, written last. It contains `building` while a release is being built and `complete` afterwards. A release directory without `complete` is considered unfinished and is rebuilt. |
 

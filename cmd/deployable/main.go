@@ -6,6 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"deployable/internal/engine"
+	"deployable/internal/spec"
+	"deployable/internal/system"
+	"deployable/internal/ui"
 )
 
 var version = "dev"
@@ -16,6 +21,8 @@ Usage:
   deployable plan     [-f spec]            show what apply would change
   deployable apply    [-f spec] [--prune] [--upgrade-packages] [--no-input] [--no-color]
                                        make the server match the spec
+  deployable auto-update run           check the [auto_update] repo now
+  deployable auto-update disable       turn auto-update off
   deployable status                        show live releases and service state
   deployable rollback <service>            switch back to the previous release
   deployable gc       [--keep N]           delete old releases not needed for rollback
@@ -33,13 +40,13 @@ func main() {
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	if err := dispatch(cmd, args); err != nil {
-		fmt.Fprint(os.Stderr, formatError(err))
+		fmt.Fprint(os.Stderr, ui.FormatError(err))
 		os.Exit(1)
 	}
 }
 
 type flags struct {
-	ctx        *Ctx
+	ctx        *engine.Ctx
 	file       string
 	prune      bool
 	keep       int
@@ -47,7 +54,7 @@ type flags struct {
 }
 
 func parse(name string, args []string, extra func(*flag.FlagSet, *flags)) (*flags, error) {
-	f := &flags{ctx: &Ctx{}}
+	f := &flags{ctx: &engine.Ctx{}}
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.StringVar(&f.ctx.OptDir, "opt-dir", "/opt", "directory holding releases")
 	fs.StringVar(&f.ctx.StateDir, "state-dir", "/var/lib/deployable", "directory for deployable state")
@@ -66,9 +73,9 @@ func parse(name string, args []string, extra func(*flag.FlagSet, *flags)) (*flag
 		return nil, err
 	}
 	if f.ctx.NoSystemd {
-		f.ctx.Init = noopInit{}
+		f.ctx.Init = system.Noop{}
 	} else {
-		f.ctx.Init = systemd{}
+		f.ctx.Init = system.Systemd{}
 	}
 	return f, nil
 }
@@ -83,7 +90,7 @@ func (f *flags) specSource() string {
 	return "deployable.toml"
 }
 
-func needRoot(c *Ctx) error {
+func needRoot(c *engine.Ctx) error {
 	if !c.NoSystemd {
 		if _, err := exec.LookPath("systemctl"); err != nil {
 			return fmt.Errorf("systemctl not found; use --no-systemd for a dry environment")
@@ -100,8 +107,8 @@ func dispatch(cmd string, args []string) error {
 		fs.StringVar(&f.file, "f", "", "spec file, URL or git repo")
 		fs.BoolVar(&f.prune, "prune", false, "remove services and managed files that are no longer in the spec")
 		fs.BoolVar(&f.ctx.UpgradePackages, "upgrade-packages", false, "also upgrade the packages listed in the spec")
-		fs.BoolFunc("no-color", "disable colored output (also: NO_COLOR=1)", func(string) error { colorOut, colorErr = false, false; return nil })
-		fs.BoolVar(&noInput, "no-input", false, "never let steps prompt, even from a terminal (also: DEPLOYABLE_NO_INPUT=1)")
+		fs.BoolFunc("no-color", "disable colored output (also: NO_COLOR=1)", func(string) error { ui.DisableColor(); return nil })
+		fs.BoolVar(&ui.NoInput, "no-input", false, "never let steps prompt, even from a terminal (also: DEPLOYABLE_NO_INPUT=1)")
 	}
 	switch cmd {
 	case "plan", "apply":
@@ -109,7 +116,7 @@ func dispatch(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		sp, err := LoadSpec(f.specSource())
+		sp, err := spec.Load(f.specSource())
 		if err != nil {
 			return err
 		}
@@ -124,33 +131,29 @@ func dispatch(cmd string, args []string) error {
 			}
 			defer unlock()
 		}
-		// Before the plan: planning already needs access to the repos.
-		ready, err := c.SetupDeployKeys(sp, cmd == "apply")
-		if err != nil || !ready {
-			return err
+		return c.Converge(sp, engine.Options{Apply: cmd == "apply", Prune: f.prune})
+
+	case "auto-update":
+		if len(args) == 0 || (args[0] != "run" && args[0] != "disable") {
+			return fmt.Errorf("usage: deployable auto-update run|disable")
 		}
-		st, err := c.LoadState()
+		f, err := parse(cmd, args[1:], nil)
 		if err != nil {
 			return err
 		}
-		p, err := c.BuildPlan(sp, st)
+		c := f.ctx
+		if err := needRoot(c); err != nil {
+			return err
+		}
+		if args[0] == "run" {
+			return c.RunAutoUpdate()
+		}
+		unlock, err := c.Lock()
 		if err != nil {
 			return err
 		}
-		p.Print(f.prune)
-		if cmd == "plan" {
-			return nil
-		}
-		if p.Empty(f.prune) {
-			logf("Nothing to do.")
-		} else {
-			logf("")
-			if err := c.Apply(sp, st, p, f.prune); err != nil {
-				return err
-			}
-		}
-		logf("\nApply complete.")
-		return nil
+		defer unlock()
+		return c.DisableAutoUpdate()
 
 	case "status":
 		f, err := parse(cmd, args, nil)
@@ -164,7 +167,7 @@ func dispatch(cmd string, args []string) error {
 		f.ctx.Status(st)
 		f.ctx.StatusFiles(st)
 		f.ctx.StatusTasks(st)
-		return nil
+		return f.ctx.StatusAutoUpdate()
 
 	case "rollback":
 		f, err := parse(cmd, args, nil)
@@ -202,17 +205,7 @@ func dispatch(cmd string, args []string) error {
 			return err
 		}
 		defer unlock()
-		st, err := c.LoadState()
-		if err != nil {
-			return err
-		}
-		for name, ss := range st.Services {
-			if n := f.keep + 1; len(ss.History) > n {
-				ss.History = ss.History[len(ss.History)-n:]
-			}
-			c.gcService(name, ss)
-		}
-		return c.SaveState(st)
+		return c.GC(f.keep)
 
 	case "version", "--version", "-v":
 		fmt.Println("deployable", version)

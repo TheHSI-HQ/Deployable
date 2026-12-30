@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"errors"
@@ -19,6 +19,9 @@ var (
 	colorErr = detectColor(os.Stderr)
 )
 
+// DisableColor turns colored output off (--no-color).
+func DisableColor() { colorOut, colorErr = false, false }
+
 func detectColor(f *os.File) bool {
 	if os.Getenv("NO_COLOR") != "" {
 		return false
@@ -31,7 +34,7 @@ func detectColor(f *os.File) bool {
 	if os.Getenv("TERM") == "dumb" {
 		return false
 	}
-	return isTerminal(f)
+	return IsTerminal(f)
 }
 
 func sgr(on bool, code, s string) string {
@@ -42,16 +45,16 @@ func sgr(on bool, code, s string) string {
 }
 
 // out-side (stdout) styles
-func bold(s string) string   { return sgr(colorOut, "1", s) }
-func dim(s string) string    { return sgr(colorOut, "2", s) }
+func Bold(s string) string   { return sgr(colorOut, "1", s) }
+func Dim(s string) string    { return sgr(colorOut, "2", s) }
 func red(s string) string    { return sgr(colorOut, "31", s) }
-func green(s string) string  { return sgr(colorOut, "32", s) }
+func Green(s string) string  { return sgr(colorOut, "32", s) }
 func yellow(s string) string { return sgr(colorOut, "33", s) }
 func cyan(s string) string   { return sgr(colorOut, "36", s) }
 
 // paint styles one log line by its shape. It only ever adds escape codes
 // around text; with colors off it returns the line unchanged.
-func paint(line string) string {
+func Paint(line string) string {
 	if !colorOut || line == "" {
 		return line
 	}
@@ -61,65 +64,60 @@ func paint(line string) string {
 	case strings.HasPrefix(trimmed, "==> "):
 		rest := trimmed[4:]
 		if strings.Contains(rest, "nothing to do") {
-			return indent + dim("==> "+rest)
+			return indent + Dim("==> "+rest)
 		}
-		return indent + bold(cyan("==>")) + " " + bold(rest)
+		return indent + Bold(cyan("==>")) + " " + Bold(rest)
 	case strings.HasPrefix(trimmed, "Apply complete."):
-		return indent + bold(green(trimmed))
+		return indent + Bold(Green(trimmed))
 	case strings.HasPrefix(trimmed, "Nothing to do."):
-		return indent + green(trimmed)
+		return indent + Green(trimmed)
 	case strings.HasPrefix(trimmed, "Plan: "):
-		return indent + bold("Plan:") + trimmed[5:]
+		return indent + Bold("Plan:") + trimmed[5:]
 	case strings.Contains(line, " - skipped "), strings.HasPrefix(trimmed, "[no-systemd]"):
-		return dim(line)
+		return Dim(line)
 	case strings.HasPrefix(trimmed, "+ "):
-		return indent + green("+") + trimmed[1:]
+		return indent + Green("+") + trimmed[1:]
 	case strings.HasPrefix(trimmed, "- "):
 		return indent + red("-") + trimmed[1:]
 	case strings.HasPrefix(trimmed, "~ "):
 		return indent + yellow("~") + trimmed[1:]
 	case indent == "" && strings.HasSuffix(trimmed, ":"):
-		return bold(trimmed) // "service foo:" headers in a plan
+		return Bold(trimmed) // "service foo:" headers in a plan
 	}
 	r := strings.NewReplacer(
-		"FAILED:", bold(red("FAILED:")),
-		"WARNING:", bold(yellow("WARNING:")),
-		": + ", ": "+green("+")+" ",
+		"FAILED:", Bold(red("FAILED:")),
+		"WARNING:", Bold(yellow("WARNING:")),
+		": + ", ": "+Green("+")+" ",
 		": - ", ": "+red("-")+" ",
 		": ~ ", ": "+yellow("~")+" ",
-		"up to date", green("up to date"),
+		"up to date", Green("up to date"),
 		"not in spec", yellow("not in spec"),
-		"is running again", green("is running again"),
-		": live on release", ": "+green("live")+" on release",
+		"is running again", Green("is running again"),
+		": live on release", ": "+Green("live")+" on release",
 		"restoring previous", yellow("restoring previous"),
 		"cleaning up", yellow("cleaning up"),
-		"already built", dim("already built"),
+		"already built", Dim("already built"),
 	)
 	return r.Replace(line)
 }
 
-// logCmd announces a command about to run: "    prefix $ command".
-func logCmd(prefix, line string) {
-	fmt.Println("    " + dim(prefix) + " " + bold(green("$")) + " " + line)
-}
-
 var tableWords = map[string]func(string) string{
-	"active": green, "ok": green, "inactive": red, "missing": red,
-	"modified": yellow, "files-only": dim,
+	"active": Green, "ok": Green, "inactive": red, "missing": red,
+	"modified": yellow, "files-only": Dim,
 }
 
 var tableCell = regexp.MustCompile(`(^|  )(active|inactive|ok|missing|modified|files-only)(  |$)`)
 
 // paintTable colors an already aligned (tabwriter) table: a bold header and
 // state words. It runs after alignment so escape codes cannot skew columns.
-func paintTable(s string) string {
+func PaintTable(s string) string {
 	if !colorOut {
 		return s
 	}
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	for i, l := range lines {
 		if i == 0 {
-			lines[i] = bold(l)
+			lines[i] = Bold(l)
 			continue
 		}
 		lines[i] = tableCell.ReplaceAllStringFunc(l, func(m string) string {
@@ -132,21 +130,21 @@ func paintTable(s string) string {
 
 // ---- failed commands ---------------------------------------------------
 
-const tailLines = 8
+const TailLines = 8
 
 // cmdError is a command that ran and failed (or could not start). Its text is
 // the same as before it was a type; the extra fields feed formatError.
-type cmdError struct {
+type CmdError struct {
 	Prefix string   // "command failed: " or ""
 	Cmd    string   // the command line
 	Err    error    // usually *exec.ExitError
 	Tail   []string // last lines of its output
 }
 
-func (e *cmdError) Error() string { return e.Prefix + e.Cmd + ": " + e.Err.Error() }
-func (e *cmdError) Unwrap() error { return e.Err }
+func (e *CmdError) Error() string { return e.Prefix + e.Cmd + ": " + e.Err.Error() }
+func (e *CmdError) Unwrap() error { return e.Err }
 
-func (e *cmdError) exitCode() (int, bool) {
+func (e *CmdError) exitCode() (int, bool) {
 	var ee *exec.ExitError
 	if errors.As(e.Err, &ee) {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
@@ -165,7 +163,7 @@ func (e *cmdError) exitCode() (int, bool) {
 func errFrames(err error) (frames []string, leaf error) {
 	cur := err
 	for {
-		if _, ok := cur.(*cmdError); ok {
+		if _, ok := cur.(*CmdError); ok {
 			return frames, cur
 		}
 		next := errors.Unwrap(cur)
@@ -184,7 +182,7 @@ func errFrames(err error) (frames []string, leaf error) {
 }
 
 func hintFor(leaf error) string {
-	ce, ok := leaf.(*cmdError)
+	ce, ok := leaf.(*CmdError)
 	if !ok {
 		return ""
 	}
@@ -196,7 +194,7 @@ func hintFor(leaf error) string {
 			return "command found but not executable; check its file mode and interpreter line"
 		}
 	}
-	if noInput || !stdinIsTerminal() {
+	if NoInput || !StdinIsTerminal() {
 		for _, l := range ce.Tail {
 			low := strings.ToLower(l)
 			if strings.Contains(low, "terminal") || strings.Contains(low, "tty") || strings.Contains(low, "interactive") {
@@ -210,7 +208,7 @@ func hintFor(leaf error) string {
 var ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // formatError renders an error as a short, labelled block for stderr.
-func formatError(err error) string {
+func FormatError(err error) string {
 	st := func(code, s string) string { return sgr(colorErr, code, s) }
 	label := func(s string) string { return st("2", fmt.Sprintf("  %-10s", s+":")) }
 	indentLines := func(s string, n int) string {
@@ -220,7 +218,7 @@ func formatError(err error) string {
 	frames, leaf := errFrames(err)
 	var b strings.Builder
 	b.WriteString("\n" + st("1;31", "error:") + " ")
-	ce, isCmd := leaf.(*cmdError)
+	ce, isCmd := leaf.(*CmdError)
 
 	switch {
 	case isCmd:

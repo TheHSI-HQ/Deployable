@@ -2,7 +2,8 @@ version: 2
 project_name: deployable
 
 builds:
-  - env: [CGO_ENABLED=0]
+  - main: ./cmd/deployable
+    env: [CGO_ENABLED=0]
     goos: [linux]
     goarch: [amd64, arm64]
     flags: [-trimpath]
@@ -14,7 +15,7 @@ archives:
     files:
       - README.md
       - SPEC.md
-      - example.toml
+      - examples/example.toml
 
 checksum:
   name_template: checksums.txt
@@ -27,6 +28,6 @@ changelog:
 release:
   # install.sh is attached so users can fetch the matching installer too.
   extra_files:
-    - glob: ./install.sh
+    - glob: ./scripts/install.sh
   # Tags with a suffix (v1.2.0-rc1) are marked as pre-releases.
   prerelease: auto

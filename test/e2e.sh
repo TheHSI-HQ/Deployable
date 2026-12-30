@@ -355,4 +355,61 @@ SUM=$(sha256sum "$T/state/keys/default")
 if ob apply -f "$T/key.toml" </dev/null >"$T/key2.out" 2>&1; then fail "still unauthorized"; fi
 [ "$SUM" = "$(sha256sum "$T/state/keys/default")" ] || fail "existing key must not be replaced"
 
+echo "--- auto-update: off by default"
+[ ! -e "$T/units/deployable_auto-update.timer" ] || fail "auto-update must be opt-in"
+
+mkrepo auto
+git -C "$T/auto" config uploadpack.allowAnySHA1InWant true
+AOPT="$T/auto-opt"
+ab() { local c=$1; shift; "$BIN" "$c" --opt-dir "$AOPT" --state-dir "$T/astate" --unit-dir "$T/units" --settle 1 "$@"; }
+au() { "$BIN" auto-update "$1" --opt-dir "$AOPT" --state-dir "$T/astate" --unit-dir "$T/units" --settle 1; }
+# spec <trigger lines>
+spec() {
+  printf '[auto_update]\nrepo = "%s"\nfile = "ops/app.toml"\n%b\n[[service]]\nname = "auto"\nrepo = "%s"\nhealth_timeout = "4s"\nexec = "/bin/sh {{current}}/run.sh"\n' "$T/auto" "$1" "$T/auto"
+}
+commit() { echo "$1" > "$T/auto/VERSION"; git -C "$T/auto" add -A; git -C "$T/auto" commit -qm "$1"; }
+live() { cat "$AOPT/auto/current/VERSION"; }
+
+mkdir "$T/auto/ops"; printf '#!/bin/sh\nsleep 1000\n' > "$T/auto/run.sh"
+spec 'on = "branch"\nbranch = "main"' > "$T/auto/ops/app.toml"; commit one
+
+echo "--- auto-update: branch"
+ab plan -f "$T/auto/ops/app.toml" | grep >/dev/null "enable: branch main" || fail "plan should announce auto-update"
+ab apply -f "$T/auto/ops/app.toml" >/dev/null
+grep -q "auto-update run" "$T/units/deployable_auto-update.service" || fail "service unit"
+grep -q "OnUnitActiveSec=300s" "$T/units/deployable_auto-update.timer" || fail "timer unit"
+au run >/dev/null
+au run | grep >/dev/null "up to date" || fail "unchanged branch must be a no-op"
+commit two; au run >/dev/null
+[ "$(live)" = two ] || fail "new commit not applied"
+
+echo "--- auto-update: a bad commit keeps the old release and is retried three times"
+touch "$T/auto/BROKEN"; commit bad
+for _ in 1 2 3; do au run >/dev/null 2>&1 && fail "bad commit must fail"; done
+au run | grep >/dev/null "failed 3 times" || fail "should give up"
+[ "$(live)" = two ] || fail "old release lost"
+ab status | grep >/dev/null "failed 3 time" || fail "status should warn"
+rm "$T/auto/BROKEN"; commit three; au run >/dev/null
+[ "$(live)" = three ] || fail "fixed commit not applied"
+
+echo "--- auto-update: tags"
+spec 'on = "tag"' > "$T/auto/ops/app.toml"; commit four; git -C "$T/auto" tag v1.9.0
+au run >/dev/null   # the branch delivers the switch to tag mode
+au run >/dev/null
+commit untagged; au run >/dev/null
+[ "$(live)" = four ] || fail "an untagged commit must not deploy"
+commit five; git -C "$T/auto" tag -a v1.10.0 -m x; commit six; au run >/dev/null
+[ "$(live)" = five ] || fail "newest tag not applied: $(live)"
+ab apply -f "$T/auto/ops/app.toml" | grep >/dev/null "Nothing to do" || fail "manual apply must agree with the timer"
+git -C "$T/auto" tag -d v1.10.0 >/dev/null
+au run | grep >/dev/null "not downgrading" || fail "must not downgrade"
+
+echo "--- auto-update: removing the section turns it off"
+sed '/^\[auto_update\]/,/^\[\[service\]\]/{/^\[\[service\]\]/!d}' "$T/auto/ops/app.toml" > "$T/off.toml"
+ab apply -f "$T/off.toml" >/dev/null
+[ ! -e "$T/units/deployable_auto-update.timer" ] || fail "timer should be gone"
+[ ! -e "$T/astate/auto-update.json" ] || fail "config should be gone"
+au run >/dev/null 2>&1 && fail "run without opt-in must fail"
+au disable >/dev/null
+
 echo "ALL E2E CHECKS PASSED"

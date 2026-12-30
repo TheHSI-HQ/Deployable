@@ -1,28 +1,26 @@
-package main
+package engine
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"deployable/internal/fsutil"
+	"deployable/internal/shell"
+	"deployable/internal/spec"
+	"deployable/internal/ui"
 )
 
 type filePlan struct {
-	F       File
+	F       spec.File
 	Changes []string
-}
-
-func sha256hex(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
 }
 
 // desiredContent returns what the file should contain. ready is false when
 // the content comes from a service release that has not been built yet.
-func (c *Ctx) desiredContent(f File, ids map[string]string, known map[string]bool) (data []byte, ready bool, err error) {
+func (c *Ctx) desiredContent(f spec.File, ids map[string]string, known map[string]bool) (data []byte, ready bool, err error) {
 	if f.Content != nil {
 		data = []byte(*f.Content)
 	} else {
@@ -38,8 +36,8 @@ func (c *Ctx) desiredContent(f File, ids map[string]string, known map[string]boo
 	}
 	if f.Template {
 		var terr error
-		data = placeholderRe.ReplaceAllFunc(data, func(m []byte) []byte {
-			name := placeholderRe.FindSubmatch(m)[1]
+		data = spec.PlaceholderRe.ReplaceAllFunc(data, func(m []byte) []byte {
+			name := spec.PlaceholderRe.FindSubmatch(m)[1]
 			if !known[string(name)] {
 				terr = fmt.Errorf("placeholder %s references unknown service", m)
 				return m
@@ -53,7 +51,7 @@ func (c *Ctx) desiredContent(f File, ids map[string]string, known map[string]boo
 	return data, true, nil
 }
 
-func (c *Ctx) planFile(f File, ids map[string]string, known map[string]bool) (filePlan, error) {
+func (c *Ctx) planFile(f spec.File, ids map[string]string, known map[string]bool) (filePlan, error) {
 	fp := filePlan{F: f}
 	data, ready, err := c.desiredContent(f, ids, known)
 	if err != nil {
@@ -89,7 +87,7 @@ func (c *Ctx) planFile(f File, ids map[string]string, known map[string]bool) (fi
 
 func fileEnv(path string) []string { return append(os.Environ(), "ONEBOX_FILE="+path) }
 
-func recordFile(st *State, f File, sum string) bool {
+func recordFile(st *State, f spec.File, sum string) bool {
 	fs := FileState{SHA256: sum, OnChange: f.OnChange}
 	if cur := st.Files[f.Path]; cur != nil && *cur == fs {
 		return false
@@ -101,7 +99,7 @@ func recordFile(st *State, f File, sum string) bool {
 // applyFile writes the file transactionally: write atomically, run
 // validate, run on_change (only if content changed). Any failure restores
 // the previous content.
-func (c *Ctx) applyFile(f File, ids map[string]string, known map[string]bool, st *State) error {
+func (c *Ctx) applyFile(f spec.File, ids map[string]string, known map[string]bool, st *State) error {
 	data, ready, err := c.desiredContent(f, ids, known)
 	if err != nil {
 		return err
@@ -121,7 +119,7 @@ func (c *Ctx) applyFile(f File, ids map[string]string, known map[string]bool, st
 			oldMode = fi.Mode().Perm()
 		}
 	}
-	sum := sha256hex(data)
+	sum := fsutil.SHA256Hex(data)
 	if existed && bytes.Equal(old, data) && oldMode == mode {
 		if recordFile(st, f, sum) {
 			return c.SaveState(st)
@@ -130,32 +128,32 @@ func (c *Ctx) applyFile(f File, ids map[string]string, known map[string]bool, st
 	}
 
 	if existed {
-		logf("==> file %s: updating", f.Path)
+		ui.Logf("==> file %s: updating", f.Path)
 	} else {
-		logf("==> file %s: creating", f.Path)
+		ui.Logf("==> file %s: creating", f.Path)
 	}
 	restore := func() {
 		if existed {
-			_ = writeFileAtomic(f.Path, old, oldMode)
+			_ = fsutil.WriteFileAtomic(f.Path, old, oldMode)
 		} else {
 			os.Remove(f.Path)
 		}
 	}
-	if err := writeFileAtomic(f.Path, data, mode); err != nil {
+	if err := fsutil.WriteFileAtomic(f.Path, data, mode); err != nil {
 		return err
 	}
 	env := fileEnv(f.Path)
 	if f.Validate != "" {
-		if err := runShell("file", "/", env, f.Validate); err != nil {
+		if err := shell.RunShell("file", "/", env, f.Validate); err != nil {
 			restore()
 			return fmt.Errorf("validation failed, previous content restored: %w", err)
 		}
 	}
 	if f.OnChange != "" && (!existed || !bytes.Equal(old, data)) {
-		if err := runShell("file", "/", env, f.OnChange); err != nil {
+		if err := shell.RunShell("file", "/", env, f.OnChange); err != nil {
 			restore()
-			logf("  re-running on_change with the restored file")
-			_ = runShell("file", "/", env, f.OnChange)
+			ui.Logf("  re-running on_change with the restored file")
+			_ = shell.RunShell("file", "/", env, f.OnChange)
 			return fmt.Errorf("on_change failed, previous content restored: %w", err)
 		}
 	}
@@ -180,24 +178,24 @@ func (c *Ctx) removeManagedFile(path string, st *State) error {
 	if err != nil {
 		return err
 	}
-	if sha256hex(old) != fs.SHA256 {
-		logf("==> file %s: modified outside deployable, leaving it in place and forgetting it", path)
+	if fsutil.SHA256Hex(old) != fs.SHA256 {
+		ui.Logf("==> file %s: modified outside deployable, leaving it in place and forgetting it", path)
 		return forget()
 	}
 	mode := os.FileMode(0o644)
 	if fi, err := os.Stat(path); err == nil {
 		mode = fi.Mode().Perm()
 	}
-	logf("==> removing file %s", path)
+	ui.Logf("==> removing file %s", path)
 	if err := os.Remove(path); err != nil {
 		return err
 	}
 	env := fileEnv(path)
-	restore := func() { _ = writeFileAtomic(path, old, mode) }
+	restore := func() { _ = fsutil.WriteFileAtomic(path, old, mode) }
 	if fs.OnChange != "" {
-		if err := runShell("file", "/", env, fs.OnChange); err != nil {
+		if err := shell.RunShell("file", "/", env, fs.OnChange); err != nil {
 			restore()
-			_ = runShell("file", "/", env, fs.OnChange)
+			_ = shell.RunShell("file", "/", env, fs.OnChange)
 			return fmt.Errorf("on_change failed after removal, file restored: %w", err)
 		}
 	}

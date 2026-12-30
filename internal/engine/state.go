@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"encoding/json"
@@ -98,6 +98,9 @@ func (c *Ctx) SaveState(st *State) error {
 	return os.Rename(tmp, c.statePath())
 }
 
+// ErrLocked means another run holds the lock.
+var ErrLocked = errors.New("another deployable run is in progress")
+
 // Lock takes an exclusive lock so two deployable runs can't collide.
 func (c *Ctx) Lock() (func(), error) {
 	if err := os.MkdirAll(c.StateDir, 0o755); err != nil {
@@ -109,7 +112,7 @@ func (c *Ctx) Lock() (func(), error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("another deployable run is in progress (lock %s)", f.Name())
+		return nil, fmt.Errorf("%w (lock %s)", ErrLocked, f.Name())
 	}
 	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }

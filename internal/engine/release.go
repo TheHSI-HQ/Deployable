@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"archive/tar"
@@ -15,15 +15,20 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"deployable/internal/fsutil"
+	"deployable/internal/shell"
+	"deployable/internal/spec"
+	"deployable/internal/ui"
 )
 
 // ResolveRev pins the source to an immutable identity: a commit sha for
 // git sources, the declared sha256 for artifacts.
-func ResolveRev(s Service, gitEnv ...string) (string, error) {
+func ResolveRev(s spec.Service, gitEnv ...string) (string, error) {
 	if s.Artifact != "" {
 		return s.SHA256, nil
 	}
-	if shaRe.MatchString(s.Ref) {
+	if spec.CommitRe.MatchString(s.Ref) {
 		return s.Ref, nil
 	}
 	var args []string
@@ -61,13 +66,13 @@ func ResolveRev(s Service, gitEnv ...string) (string, error) {
 
 // ReleaseID identifies a built release: same source + same build recipe
 // => same id => same directory => nothing to redo.
-func ReleaseID(s Service, rev string) string {
+func ReleaseID(s spec.Service, rev string) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%v\x00%d\x00", rev, s.Repo, s.Artifact, s.Submodules, s.StripComponents)
 	if len(s.Paths) > 0 { // only when set, so existing release ids stay the same
 		fmt.Fprintf(h, "paths=%s\x00", strings.Join(s.Paths, "\x00"))
 	}
-	for _, b := range s.Build.hashLines() {
+	for _, b := range s.Build.HashLines() {
 		fmt.Fprintf(h, "%s\n", b)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:10]
@@ -80,7 +85,7 @@ func (c *Ctx) releaseComplete(svc, id string) bool {
 	return err == nil && strings.TrimSpace(string(b)) == "complete"
 }
 
-func buildEnv(s Service, dir string) []string {
+func buildEnv(s spec.Service, dir string) []string {
 	env := os.Environ()
 	if os.Getenv("HOME") == "" {
 		env = append(env, "HOME=/root")
@@ -100,10 +105,10 @@ func buildEnv(s Service, dir string) []string {
 // absolute paths baked in by builds, e.g. Python venvs, stay valid). The
 // marker file is written last; a directory without it is considered
 // incomplete and is rebuilt. The live release is never touched.
-func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
+func (c *Ctx) PrepareRelease(s spec.Service, rev, id string) error {
 	dir := c.releaseDir(s.Name, id)
 	if c.releaseComplete(s.Name, id) {
-		logf("  %s: release %s already built", s.Name, id)
+		ui.Logf("  %s: release %s already built", s.Name, id)
 		return nil
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -115,7 +120,7 @@ func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
 	if err := os.WriteFile(filepath.Join(dir, markerFile), []byte("building\n"), 0o644); err != nil {
 		return err
 	}
-	logf("  %s: building release %s (%s)", s.Name, id, short(rev))
+	ui.Logf("  %s: building release %s (%s)", s.Name, id, short(rev))
 	var err error
 	if s.Artifact != "" {
 		err = fetchArtifact(s, dir)
@@ -134,12 +139,12 @@ func (c *Ctx) PrepareRelease(s Service, rev, id string) error {
 	return os.WriteFile(filepath.Join(dir, markerFile), []byte("complete\n"), 0o644)
 }
 
-func fetchGit(s Service, rev, dir string, gitEnv []string) error {
+func fetchGit(s spec.Service, rev, dir string, gitEnv []string) error {
 	var env []string // nil: inherit ours
 	if len(gitEnv) > 0 {
 		env = append(os.Environ(), gitEnv...)
 	}
-	git := func(args ...string) error { return run(s.Name, dir, env, "git", args...) }
+	git := func(args ...string) error { return shell.Run(s.Name, dir, env, "git", args...) }
 	steps := [][]string{{"init", "-q"}, {"remote", "add", "origin", s.Repo}}
 	fetch := []string{"fetch", "-q", "--depth", "1"}
 	if len(s.Paths) > 0 {
@@ -170,8 +175,8 @@ func fetchGit(s Service, rev, dir string, gitEnv []string) error {
 	return nil
 }
 
-func fetchArtifact(s Service, dir string) error {
-	logf("  %s: downloading %s", s.Name, s.Artifact)
+func fetchArtifact(s spec.Service, dir string) error {
+	ui.Logf("  %s: downloading %s", s.Name, s.Artifact)
 	cl := &http.Client{Timeout: 15 * time.Minute}
 	resp, err := cl.Get(s.Artifact)
 	if err != nil {
@@ -215,11 +220,6 @@ func fetchArtifact(s Service, dir string) error {
 	return err
 }
 
-func inside(root, p string) bool {
-	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 func extractTarGz(r io.Reader, dir string, strip int) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
@@ -239,7 +239,7 @@ func extractTarGz(r io.Reader, dir string, strip int) error {
 			continue
 		}
 		target := filepath.Join(dir, filepath.Join(parts[strip:]...))
-		if !inside(dir, target) {
+		if !fsutil.Inside(dir, target) {
 			return fmt.Errorf("archive entry escapes release dir: %s", h.Name)
 		}
 		mode := os.FileMode(h.Mode) & 0o777
@@ -257,7 +257,7 @@ func extractTarGz(r io.Reader, dir string, strip int) error {
 				f.Close()
 			}
 		case tar.TypeSymlink:
-			if !inside(dir, filepath.Join(filepath.Dir(target), h.Linkname)) {
+			if !fsutil.Inside(dir, filepath.Join(filepath.Dir(target), h.Linkname)) {
 				return fmt.Errorf("symlink escapes release dir: %s -> %s", h.Name, h.Linkname)
 			}
 			if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {

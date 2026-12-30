@@ -35,9 +35,10 @@ Units run `/opt/<name>/current/...`, so rollback is a symlink flip: `deployable 
 | `status` | Live release, git rev, active/inactive per service |
 | `rollback <service>` | Back to the previous deployment (unit included) |
 | `gc [--keep N]` | Delete old releases |
+| `auto-update run\|disable` | Check the watched repo now, or turn auto-update off |
 
 Spec source (`-f`): local file, `https://` URL, or `https://host/org/repo.git//path/file.toml#ref`
-(path defaults to `deployable.toml`). Default is `./deployable.toml`. See `example.toml` for a commented example and **[SPEC.md](SPEC.md)** for the full reference of every key.
+(path defaults to `deployable.toml`). Default is `./deployable.toml`. See [`examples/example.toml`](examples/example.toml) for a commented example and **[SPEC.md](SPEC.md)** for the full reference of every key.
 
 **Interactive prompts.** When `apply` is started from a terminal, `run` steps, tasks and file hooks get that terminal as stdin, so scripts can prompt (`read`, `[ -t 0 ]` checks, etc.) and prompt text shows up immediately. Guards (`when` / `unless`) never receive stdin. With no terminal (CI, cron, `</dev/null`), `--no-input`, or `DEPLOYABLE_NO_INPUT=1`, steps run with no stdin as before, so `[ -t 0 ]` is false. Step output still goes through a pipe, so `[ -t 1 ]` stays false.
 
@@ -81,6 +82,19 @@ exec = "./cleanup.sh"
 [service.timer]                           # run on a schedule instead of continuously
 OnCalendar = "daily"
 ```
+
+## Auto-update (opt-in)
+
+Add this to a spec and `apply` installs a timer that re-applies the spec from the repo:
+
+```toml
+[auto_update]
+on   = "tag"                              # or "branch" with branch = "deploy"
+repo = "git@github.com:you/app.git"
+file = "deployable.toml"
+```
+
+Services from the same repo without a `ref` deploy the tagged (or branch head) commit. Anyone who can push there can run commands as root on the server, so protect it. See SPEC.md section 5e.
 
 ## Conditional steps, tasks, vars and templates
 
@@ -137,11 +151,26 @@ Zero-downtime switching (restart has a short gap; put Caddy/socket activation in
 
 ```sh
 go test ./...
-go build -o deployable .
+go build -o deployable ./cmd/deployable
 sudo test/e2e.sh ./deployable # (needs root) full flow against a fake systemctl: deploy, idempotency, failed-release rollback, prune
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, the unit tests, the e2e script and shellcheck on every push and pull request.
+
+## Layout
+
+```
+cmd/deployable/    command-line parsing
+internal/spec/     the TOML format: types, loading, validation
+internal/engine/   plan, apply, releases, tasks, files, state, auto-update
+internal/system/   systemd and package managers
+internal/shell/    running commands
+internal/ui/       output, colors, error formatting
+internal/fsutil/   small file helpers
+examples/          example spec
+scripts/           installer
+test/              end-to-end test
+```
 
 ## Release
 

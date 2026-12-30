@@ -80,3 +80,11 @@ on_change = "systemctl reload nginx"     # runs when the content changed; failur
 # [service.timer]
 # OnCalendar = "daily"
 # Persistent = "true"
+
+# Opt-in: re-apply from a repo when a branch moves or a newer tag appears.
+# [[setup_deploykey]]
+#
+# [auto_update]
+# on   = "tag"                              # or "branch", with branch = "deploy"
+# repo = "git@github.com:you/infra.git"
+# file = "deployable.toml"

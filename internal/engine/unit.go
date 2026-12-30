@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"fmt"
@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"deployable/internal/spec"
 )
 
 func unitName(svc string) string  { return "deployable-" + svc + ".service" }
@@ -35,7 +37,7 @@ func escEnv(s string) string {
 // RenderUnit produces the systemd unit for a service. depUnits are the
 // unit names of dependencies that actually have units (not files-only).
 // Units reference <opt>/<name>/current so switching releases is a symlink flip.
-func (c *Ctx) RenderUnit(s Service, depUnits []string) string {
+func (c *Ctx) RenderUnit(s spec.Service, depUnits []string) string {
 	if s.IsFilesOnly() {
 		return ""
 	}
@@ -117,7 +119,7 @@ func (c *Ctx) RenderUnit(s Service, depUnits []string) string {
 
 // checkCalendar rejects a bad OnCalendar before anything changes: systemd
 // only logs and ignores it. Skipped where systemd-analyze is not available.
-func checkCalendar(s Service) error {
+func checkCalendar(s spec.Service) error {
 	v := s.Timer["OnCalendar"]
 	tool, err := exec.LookPath("systemd-analyze")
 	if v == "" || err != nil {
@@ -130,7 +132,7 @@ func checkCalendar(s Service) error {
 }
 
 // RenderTimer produces the .timer unit of a scheduled service ("" if none).
-func RenderTimer(s Service) string {
+func RenderTimer(s spec.Service) string {
 	if s.IsFilesOnly() || len(s.Timer) == 0 {
 		return ""
 	}

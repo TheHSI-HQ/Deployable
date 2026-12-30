@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"bytes"
@@ -11,10 +11,14 @@ import (
 	"sort"
 	"text/tabwriter"
 	"time"
+
+	"deployable/internal/fsutil"
+	"deployable/internal/spec"
+	"deployable/internal/ui"
 )
 
 type svcPlan struct {
-	Svc     Service
+	Svc     spec.Service
 	Rev, ID string
 	Unit    string
 	Timer   string
@@ -24,8 +28,8 @@ type svcPlan struct {
 
 func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 	s := p.Svc
-	logf("==> %s", s.Name)
-	if s.EnvFile != "" && !s.IsFilesOnly() && !pathExists(s.EnvFile) {
+	ui.Logf("==> %s", s.Name)
+	if s.EnvFile != "" && !s.IsFilesOnly() && !fsutil.PathExists(s.EnvFile) {
 		return fmt.Errorf("env_file %s does not exist (create it, mode 0600, before deploying)", s.EnvFile)
 	}
 	if err := c.PrepareRelease(s, p.Rev, p.ID); err != nil {
@@ -40,9 +44,9 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 	}
 	target := &Deployment{ID: p.ID, Rev: p.Rev, Unit: p.Unit, Timer: p.Timer, At: time.Now().UTC(),
 		HealthURL: s.HealthURL, HealthTimeout: s.HealthTimeout}
-	logf("  %s: activating release %s", s.Name, p.ID)
+	ui.Logf("  %s: activating release %s", s.Name, p.ID)
 	if err := c.activate(s.Name, target, p.Live); err != nil {
-		logf("  %s: FAILED: %v", s.Name, err)
+		ui.Logf("  %s: FAILED: %v", s.Name, err)
 		c.restore(s.Name, p.Live, target)
 		return err
 	}
@@ -59,7 +63,7 @@ func (c *Ctx) deploy(p svcPlan, st *State, keep int) error {
 	if n := keep + 1; len(ss.History) > n {
 		ss.History = ss.History[len(ss.History)-n:]
 	}
-	logf("  %s: live on release %s", s.Name, p.ID)
+	ui.Logf("  %s: live on release %s", s.Name, p.ID)
 	return c.SaveState(st)
 }
 
@@ -77,14 +81,14 @@ func (c *Ctx) activate(svc string, t, prev *Deployment) error {
 		c.removeTimer(svc)
 	}
 	if t.Unit != "" {
-		if err := writeFileAtomic(filepath.Join(c.UnitDir, u), []byte(t.Unit), 0o644); err != nil {
+		if err := fsutil.WriteFileAtomic(filepath.Join(c.UnitDir, u), []byte(t.Unit), 0o644); err != nil {
 			return err
 		}
 	} else if prev != nil && prev.Unit != "" {
 		c.removeUnit(svc)
 	}
 	if t.Timer != "" {
-		if err := writeFileAtomic(filepath.Join(c.UnitDir, timerName(svc)), []byte(t.Timer), 0o644); err != nil {
+		if err := fsutil.WriteFileAtomic(filepath.Join(c.UnitDir, timerName(svc)), []byte(t.Timer), 0o644); err != nil {
 			return err
 		}
 	}
@@ -120,17 +124,17 @@ func (c *Ctx) activate(svc string, t, prev *Deployment) error {
 // restore puts prev back after a failed activation (or tears down a failed first deploy).
 func (c *Ctx) restore(svc string, prev, failed *Deployment) {
 	if prev == nil {
-		logf("  %s: first deploy failed, cleaning up", svc)
+		ui.Logf("  %s: first deploy failed, cleaning up", svc)
 		c.removeUnit(svc)
 		os.RemoveAll(filepath.Join(c.OptDir, svc))
 		return
 	}
-	logf("  %s: restoring previous release %s", svc, prev.ID)
+	ui.Logf("  %s: restoring previous release %s", svc, prev.ID)
 	if err := c.activate(svc, prev, failed); err != nil {
-		logf("  %s: WARNING: restore also failed: %v", svc, err)
+		ui.Logf("  %s: WARNING: restore also failed: %v", svc, err)
 		return
 	}
-	logf("  %s: previous release is running again", svc)
+	ui.Logf("  %s: previous release is running again", svc)
 }
 
 func (c *Ctx) waitHealthy(unit string, t *Deployment) error {
@@ -188,7 +192,7 @@ func (c *Ctx) flipLink(svc, id string) error {
 func (c *Ctx) removeTimer(svc string) {
 	u := timerName(svc)
 	path := filepath.Join(c.UnitDir, u)
-	if !pathExists(path) {
+	if !fsutil.PathExists(path) {
 		return
 	}
 	_ = c.Init.Stop(u)
@@ -201,27 +205,13 @@ func (c *Ctx) removeUnit(svc string) {
 	c.removeTimer(svc)
 	u := unitName(svc)
 	path := filepath.Join(c.UnitDir, u)
-	if !pathExists(path) {
+	if !fsutil.PathExists(path) {
 		return
 	}
 	_ = c.Init.Stop(u)
 	_ = c.Init.Disable(u)
 	os.Remove(path)
 	_ = c.Init.DaemonReload()
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // Rollback switches a service back to its previous deployment.
@@ -235,13 +225,28 @@ func (c *Ctx) Rollback(svc string, st *State) error {
 		return fmt.Errorf("previous release %s is no longer on disk", prev.ID)
 	}
 	liveCopy, prevCopy := *live, *prev
-	logf("==> %s: rolling back %s -> %s", svc, liveCopy.ID, prevCopy.ID)
+	ui.Logf("==> %s: rolling back %s -> %s", svc, liveCopy.ID, prevCopy.ID)
 	if err := c.activate(svc, &prevCopy, &liveCopy); err != nil {
 		c.restore(svc, &liveCopy, &prevCopy)
 		return err
 	}
 	ss.History = ss.History[:len(ss.History)-1]
-	logf("  %s: now on release %s", svc, prevCopy.ID)
+	ui.Logf("  %s: now on release %s", svc, prevCopy.ID)
+	return c.SaveState(st)
+}
+
+// GC keeps each service's live release plus keep older ones.
+func (c *Ctx) GC(keep int) error {
+	st, err := c.LoadState()
+	if err != nil {
+		return err
+	}
+	for name, ss := range st.Services {
+		if n := keep + 1; len(ss.History) > n {
+			ss.History = ss.History[len(ss.History)-n:]
+		}
+		c.gcService(name, ss)
+	}
 	return c.SaveState(st)
 }
 
@@ -258,20 +263,20 @@ func (c *Ctx) gcService(svc string, ss *SvcState) {
 	for _, m := range matches {
 		sub := re.FindStringSubmatch(filepath.Base(m))
 		// Only touch directories we created (they carry our marker file).
-		if sub == nil || keep[sub[1]] || !pathExists(filepath.Join(m, markerFile)) {
+		if sub == nil || keep[sub[1]] || !fsutil.PathExists(filepath.Join(m, markerFile)) {
 			continue
 		}
-		logf("  gc: removing old release %s", filepath.Base(m))
+		ui.Logf("  gc: removing old release %s", filepath.Base(m))
 		os.RemoveAll(m)
 	}
 }
 
 func (c *Ctx) removeService(svc string, st *State) {
-	logf("==> removing %s", svc)
+	ui.Logf("==> removing %s", svc)
 	c.removeUnit(svc)
 	os.RemoveAll(filepath.Join(c.OptDir, svc))
 	c.gcService(svc, nil)
-	logf("  note: data in /var/lib/%s (if any) was kept", svc)
+	ui.Logf("  note: data in /var/lib/%s (if any) was kept", svc)
 	delete(st.Services, svc)
 	_ = c.SaveState(st)
 }
@@ -301,7 +306,7 @@ func (c *Ctx) Status(st *State) {
 			l.At.Local().Format("2006-01-02 15:04"), len(st.Services[n].History))
 	}
 	tw.Flush()
-	fmt.Print(paintTable(tbuf.String()))
+	fmt.Print(ui.PaintTable(tbuf.String()))
 }
 
 func (c *Ctx) StatusFiles(st *State) {
@@ -321,13 +326,13 @@ func (c *Ctx) StatusFiles(st *State) {
 		state := "ok"
 		if b, err := os.ReadFile(p); err != nil {
 			state = "missing"
-		} else if sha256hex(b) != st.Files[p].SHA256 {
+		} else if fsutil.SHA256Hex(b) != st.Files[p].SHA256 {
 			state = "modified"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", p, short(st.Files[p].SHA256), state)
 	}
 	tw.Flush()
-	fmt.Print(paintTable(tbuf.String()))
+	fmt.Print(ui.PaintTable(tbuf.String()))
 }
 
 func (c *Ctx) StatusTasks(st *State) {
@@ -347,5 +352,5 @@ func (c *Ctx) StatusTasks(st *State) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", n, short(st.Tasks[n].Hash), st.Tasks[n].At.Local().Format("2006-01-02 15:04"))
 	}
 	tw.Flush()
-	fmt.Print(paintTable(tbuf.String()))
+	fmt.Print(ui.PaintTable(tbuf.String()))
 }
